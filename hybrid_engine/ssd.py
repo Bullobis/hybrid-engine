@@ -51,27 +51,34 @@ class UncachedReader:
 
 
 class MmapReader(UncachedReader):
-    """MNN-style mmap: page-cached hits cost no disk read, but cache occupies RAM."""
+    """MNN-style mmap: page-cached hits cost no disk read, but cache occupies RAM.
+
+    v0.2.0: eviction is FIFO over insertion order.  It used to be `set.pop()`,
+    i.e. arbitrary (hash-order) -- which made "how much does the 2 GiB page
+    cache help" depend on Python's set iteration order.
+    """
 
     def __init__(self, hw: HardwareCfg):
         super().__init__(hw)
         self.capacity = hw.page_cache_MB * 1024 * 1024
-        self.cache: set[int] = set()      # resident 4 KiB pages
+        from collections import OrderedDict
+        self.cache: OrderedDict = OrderedDict()   # resident 4 KiB pages, FIFO
 
     def request(self, ranges: list[tuple[int, int]]) -> float:
         blocks = align(ranges, self.hw.read_align)
         pages = set()
         for a, b in blocks:
             pages.update(range(a // self.hw.read_align, b // self.hw.read_align))
-        hits = pages & self.cache
+        hits = pages & set(self.cache)
         miss = pages - hits
         self.requests += 1
         self.bytes_read += len(miss) * self.hw.read_align
         for p in miss:
-            if len(self.cache) >= self.capacity // self.hw.read_align and self.cache:
-                self.cache.pop()
-            if self.capacity:
-                self.cache.add(p)
+            if not self.capacity:
+                continue
+            while self.cache and len(self.cache) >= self.capacity // self.hw.read_align:
+                self.cache.popitem(last=False)
+            self.cache[p] = None
         self.page_bytes = len(self.cache) * self.hw.read_align
         return self.hw.ssd_lat_ms + len(miss) * self.hw.read_align / (self.hw.ssd_bw_GBs * 1e9) * 1000.0
 

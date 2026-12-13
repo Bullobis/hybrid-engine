@@ -172,6 +172,32 @@ class DirectFileReader(FileReader):
             self.direct_fd = None
 
 
+def cache_drop_effective(st: ExpertStore, span_mb: int = 1, reps: int = 3) -> dict:
+    """Measure whether posix_fadvise(DONTNEED) really evicts on this filesystem."""
+    fd = st.fd
+    span = min(span_mb * 1024 * 1024, st.records * st.record_bytes)
+    span -= span % 4096
+    if span <= 0:
+        return {"effective": None, "reason": "empty store"}
+    wins = []
+    for _ in range(reps):
+        if hasattr(os, "posix_fadvise"):
+            os.posix_fadvise(fd, 0, span, DONTNEED)
+        t0 = time.perf_counter(); os.pread(fd, span, 0); cold = time.perf_counter() - t0
+        t0 = time.perf_counter(); os.pread(fd, span, 0); warm = time.perf_counter() - t0
+        wins.append((cold, warm))
+    cold_ms = min(c for c, _ in wins) * 1000
+    warm_ms = min(w for _, w in wins) * 1000
+    # If the "cold" read is not materially slower than the warm one, the drop
+    # had no effect and the timings are memory bandwidth, not storage.
+    effective = cold_ms > max(0.3, 2.0 * warm_ms)
+    return {"effective": effective,
+            "cold_ms": round(cold_ms, 3), "warm_ms": round(warm_ms, 3),
+            "span_MB": round(span / 1024 ** 2, 1),
+            "note": "" if effective else
+                    "cold/warm too close => page cache was not evicted; io numbers are RAM"}
+
+
 def io_benchmark(path: str, records: int = 2048, record_bytes: int = 64 * 1024,
                  rounds: int = 6, reads_per_round: int = 64,
                  seed: int = 20261213) -> dict:
@@ -198,11 +224,21 @@ def io_benchmark(path: str, records: int = 2048, record_bytes: int = 64 * 1024,
         rd = FileReader(st, "uncached")
         seq = list(range(reads_per_round))
         dt_c, n_c = rd.request(st.ranges(seq))
+        c_syscalls = rd.syscalls
         fragmented = [(a + 8, a + 4104) for a, _ in st.ranges(seq)]
-        dt_f, n_f = rd.request(fragmented)
+        rd2 = FileReader(st, "uncached")
+        dt_f, n_f = rd2.request(fragmented)
         out["coalesce"] = {"contiguous_ms": round(dt_c, 3),
                            "fragmented_ms": round(dt_f, 3),
-                           "contiguous_bytes": n_c, "fragmented_bytes": n_f}
+                           "contiguous_bytes": n_c, "fragmented_bytes": n_f,
+                           "contiguous_syscalls": c_syscalls,
+                           "fragmented_syscalls": rd2.syscalls}
+        # v0.2.0: is the "uncached" claim actually true on this filesystem?
+        # Read one 1 MiB range twice with a DONTNEED in between.  If the second
+        # read is much faster, the drop did not take effect (overlay/virtiofs
+        # and dirty pages are common causes) and every ms/MB below is a page
+        # cache number, not a disk number.
+        out["dontneed_check"] = cache_drop_effective(st)
         return out
     finally:
         st.close()

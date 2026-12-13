@@ -1,0 +1,340 @@
+{
+  "/tmp": {
+    "records": 2048,
+    "record_bytes": 65536,
+    "total_MB": 128.0,
+    "rounds": 8,
+    "reads_per_round": 64,
+    "runs": [
+      {
+        "policy": "cached",
+        "round": 0,
+        "ms": 2.888,
+        "bytes": 4128768,
+        "MBs": 1429.83,
+        "syscalls": 244,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 1,
+        "ms": 2.698,
+        "bytes": 4128768,
+        "MBs": 1530.18,
+        "syscalls": 492,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 2,
+        "ms": 2.634,
+        "bytes": 4194304,
+        "MBs": 1592.12,
+        "syscalls": 740,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 3,
+        "ms": 2.561,
+        "bytes": 4194304,
+        "MBs": 1637.49,
+        "syscalls": 988,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 4,
+        "ms": 2.34,
+        "bytes": 4063232,
+        "MBs": 1736.46,
+        "syscalls": 1220,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 5,
+        "ms": 2.582,
+        "bytes": 4194304,
+        "MBs": 1624.51,
+        "syscalls": 1472,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 6,
+        "ms": 2.503,
+        "bytes": 4063232,
+        "MBs": 1623.21,
+        "syscalls": 1712,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 7,
+        "ms": 2.535,
+        "bytes": 4194304,
+        "MBs": 1654.39,
+        "syscalls": 1956,
+        "cache_drops": 0
+      },
+      {
+        "policy": "uncached",
+        "round": 0,
+        "ms": 2.25,
+        "bytes": 4063232,
+        "MBs": 1805.53,
+        "syscalls": 240,
+        "cache_drops": 240
+      },
+      {
+        "policy": "uncached",
+        "round": 1,
+        "ms": 2.275,
+        "bytes": 4128768,
+        "MBs": 1814.66,
+        "syscalls": 488,
+        "cache_drops": 488
+      },
+      {
+        "policy": "uncached",
+        "round": 2,
+        "ms": 2.233,
+        "bytes": 4194304,
+        "MBs": 1877.99,
+        "syscalls": 740,
+        "cache_drops": 740
+      },
+      {
+        "policy": "uncached",
+        "round": 3,
+        "ms": 2.242,
+        "bytes": 4128768,
+        "MBs": 1841.45,
+        "syscalls": 972,
+        "cache_drops": 972
+      },
+      {
+        "policy": "uncached",
+        "round": 4,
+        "ms": 2.256,
+        "bytes": 4194304,
+        "MBs": 1859.54,
+        "syscalls": 1216,
+        "cache_drops": 1216
+      },
+      {
+        "policy": "uncached",
+        "round": 5,
+        "ms": 2.297,
+        "bytes": 4128768,
+        "MBs": 1797.31,
+        "syscalls": 1460,
+        "cache_drops": 1460
+      },
+      {
+        "policy": "uncached",
+        "round": 6,
+        "ms": 2.382,
+        "bytes": 4128768,
+        "MBs": 1733.48,
+        "syscalls": 1700,
+        "cache_drops": 1700
+      },
+      {
+        "policy": "uncached",
+        "round": 7,
+        "ms": 2.146,
+        "bytes": 4194304,
+        "MBs": 1954.14,
+        "syscalls": 1948,
+        "cache_drops": 1948
+      }
+    ],
+    "coalesce": {
+      "contiguous_ms": 3.413,
+      "fragmented_ms": 0.219,
+      "contiguous_bytes": 4194304,
+      "fragmented_bytes": 524288,
+      "contiguous_syscalls": 4,
+      "fragmented_syscalls": 128
+    },
+    "dontneed_check": {
+      "effective": false,
+      "cold_ms": 0.043,
+      "warm_ms": 0.041,
+      "span_MB": 1.0,
+      "note": "cold/warm too close => page cache was not evicted; io numbers are RAM"
+    },
+    "filesystem": "/tmp"
+  },
+  "/home/user": {
+    "records": 2048,
+    "record_bytes": 65536,
+    "total_MB": 128.0,
+    "rounds": 8,
+    "reads_per_round": 64,
+    "runs": [
+      {
+        "policy": "cached",
+        "round": 0,
+        "ms": 137.336,
+        "bytes": 4128768,
+        "MBs": 30.06,
+        "syscalls": 244,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 1,
+        "ms": 115.374,
+        "bytes": 4128768,
+        "MBs": 35.79,
+        "syscalls": 492,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 2,
+        "ms": 113.771,
+        "bytes": 4194304,
+        "MBs": 36.87,
+        "syscalls": 740,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 3,
+        "ms": 102.987,
+        "bytes": 4194304,
+        "MBs": 40.73,
+        "syscalls": 988,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 4,
+        "ms": 88.963,
+        "bytes": 4063232,
+        "MBs": 45.67,
+        "syscalls": 1220,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 5,
+        "ms": 88.813,
+        "bytes": 4194304,
+        "MBs": 47.23,
+        "syscalls": 1472,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 6,
+        "ms": 86.004,
+        "bytes": 4063232,
+        "MBs": 47.24,
+        "syscalls": 1712,
+        "cache_drops": 0
+      },
+      {
+        "policy": "cached",
+        "round": 7,
+        "ms": 91.041,
+        "bytes": 4194304,
+        "MBs": 46.07,
+        "syscalls": 1956,
+        "cache_drops": 0
+      },
+      {
+        "policy": "uncached",
+        "round": 0,
+        "ms": 60.208,
+        "bytes": 4063232,
+        "MBs": 67.49,
+        "syscalls": 240,
+        "cache_drops": 240
+      },
+      {
+        "policy": "uncached",
+        "round": 1,
+        "ms": 68.456,
+        "bytes": 4128768,
+        "MBs": 60.31,
+        "syscalls": 488,
+        "cache_drops": 488
+      },
+      {
+        "policy": "uncached",
+        "round": 2,
+        "ms": 63.552,
+        "bytes": 4194304,
+        "MBs": 66.0,
+        "syscalls": 740,
+        "cache_drops": 740
+      },
+      {
+        "policy": "uncached",
+        "round": 3,
+        "ms": 38.352,
+        "bytes": 4128768,
+        "MBs": 107.65,
+        "syscalls": 972,
+        "cache_drops": 972
+      },
+      {
+        "policy": "uncached",
+        "round": 4,
+        "ms": 42.897,
+        "bytes": 4194304,
+        "MBs": 97.78,
+        "syscalls": 1216,
+        "cache_drops": 1216
+      },
+      {
+        "policy": "uncached",
+        "round": 5,
+        "ms": 37.538,
+        "bytes": 4128768,
+        "MBs": 109.99,
+        "syscalls": 1460,
+        "cache_drops": 1460
+      },
+      {
+        "policy": "uncached",
+        "round": 6,
+        "ms": 56.081,
+        "bytes": 4128768,
+        "MBs": 73.62,
+        "syscalls": 1700,
+        "cache_drops": 1700
+      },
+      {
+        "policy": "uncached",
+        "round": 7,
+        "ms": 38.047,
+        "bytes": 4194304,
+        "MBs": 110.24,
+        "syscalls": 1948,
+        "cache_drops": 1948
+      }
+    ],
+    "coalesce": {
+      "contiguous_ms": 17.629,
+      "fragmented_ms": 78.651,
+      "contiguous_bytes": 4194304,
+      "fragmented_bytes": 524288,
+      "contiguous_syscalls": 4,
+      "fragmented_syscalls": 128
+    },
+    "dontneed_check": {
+      "effective": true,
+      "cold_ms": 4.93,
+      "warm_ms": 0.139,
+      "span_MB": 1.0,
+      "note": ""
+    },
+    "filesystem": "/home/user"
+  }
+}

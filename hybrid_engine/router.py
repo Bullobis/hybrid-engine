@@ -109,7 +109,8 @@ class CooccurrencePredictor:
     def fit(self, trace: list[list[int]], n: int, k: int):
         self.n, self.k = n, k
         for prev, cur in zip(trace, trace[1:]):
-            self.global_cnt.update()
+            # v0.2.0: dropped `self.global_cnt.update()` -- defaultdict.update()
+            # with no argument is a no-op that only looked like accounting.
             for e in cur: self.global_cnt[e] += 1.0
             for p in prev:
                 row = self.table[p]

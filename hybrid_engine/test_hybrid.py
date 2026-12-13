@@ -1,14 +1,13 @@
 """Run: python3 -m unittest hybrid_engine.test_hybrid -v"""
 import unittest, os, tempfile
 from .config import ModelCfg, HardwareCfg, SimCfg
-from .directory import ExpertDirectory, ReuseRanking, BANK, HOST, FILE
+from .directory import ExpertDirectory, ReuseRanking, BANK, HOST
 from .ssd import align, UncachedReader, MmapReader
 from .kv import kv_bytes, prefix_cacheable
 from .sim import Simulation, worst_case_toks_per_s
 from .store import ExpertStore, FileReader, DirectFileReader, io_benchmark
 from .kernel import make_packed, dequant_ref, fused_dequant_gemv, naive_gemv, packed_bytes
-from .router import (TraceGenerator, evaluate, PopularityBaseline,
-                     CooccurrencePredictor, WindowedReusePredictor)
+from .router import TraceGenerator, evaluate, WindowedReusePredictor
 
 
 class TestDirectory(unittest.TestCase):
@@ -49,6 +48,44 @@ class TestDirectory(unittest.TestCase):
                          self.m.expert_records)
 
 
+class TestRanking(unittest.TestCase):
+    def test_lazy_decay_equals_explicit_rebuild(self):
+        from hybrid_engine.directory import ReuseRanking
+        import random
+        rng = random.Random(5)
+        a = ReuseRanking(16, decay=0.9)
+        ref = [0.0] * 16
+        for step in range(40):
+            for _ in range(3):
+                e = rng.randrange(16)
+                a.tick(e, 1.0)
+                ref[e] += 1.0
+            a.advance()
+            ref = [x * 0.9 for x in ref]
+        self.assertLess(max(abs(a.value(e) - ref[e]) for e in range(16)), 1e-9)
+        expect = sorted(range(16), key=lambda e: (-ref[e], e))
+        self.assertEqual(a.order(range(16)), expect)
+
+    def test_lazy_decay_does_not_rebuild_every_round(self):
+        from hybrid_engine.directory import ReuseRanking
+        r = ReuseRanking(4096, decay=0.995)
+        ids = [id(r._raw)]
+        for _ in range(500):
+            r.advance()
+        self.assertEqual(ids[0], id(r._raw))   # same list object: O(1) per round
+
+    def test_cold_start_seeded_by_prior(self):
+        from hybrid_engine.directory import ExpertDirectory
+        m = ModelCfg(layers=4, experts=8, topk=2)
+        hw = HardwareCfg(vram_records=4, ram_records=8)
+        prior = [0.0] * m.expert_records
+        for layer in range(m.layers):
+            prior[layer * m.experts + 5] = 100.0     # expert 5 of each layer is hot
+        d = ExpertDirectory(m, hw, prior=prior)
+        self.assertEqual(len(d.bank), 4)
+        self.assertTrue(all(e % m.experts == 5 for e in d.bank))
+
+
 class TestSSD(unittest.TestCase):
     def test_align_coalesce(self):
         self.assertEqual(align([(1, 5000), (4096, 9000)], 4096), [(0, 12288)])
@@ -60,6 +97,18 @@ class TestSSD(unittest.TestCase):
         self.assertGreater(ms, 0)
         self.assertEqual(rd.page_bytes, 0)
         self.assertEqual(rd.bytes_read, 8 * 1024 * 1024)
+
+    def test_mmap_eviction_is_fifo_not_arbitrary(self):
+        hw = HardwareCfg(ssd_policy="mmap", page_cache_MB=0)
+        rd = MmapReader(hw)
+        rd.capacity = 2 * 4096            # exactly two pages
+        rd.request([(0, 4096)])
+        rd.request([(4096, 8192)])
+        rd.request([(8192, 12288)])       # evicts page 0 (oldest)
+        self.assertEqual(list(rd.cache), [1, 2])
+        before = rd.bytes_read
+        rd.request([(0, 4096)])           # page 0 is gone -> one disk read
+        self.assertEqual(rd.bytes_read - before, 4096)
 
     def test_mmap_cache_hits_cost_no_disk_read(self):
         hw = HardwareCfg(ssd_policy="mmap", page_cache_MB=64)
@@ -117,12 +166,44 @@ class TestSimulation(unittest.TestCase):
         self.assertGreater(r.toks_per_s, bound)
         self.assertGreater(r.hit_rate, 0.5)
 
-    def test_wider_window_raises_prefetch_hit_rate(self):
+    def test_wider_window_issues_more_and_late_hits_rise(self):
+        """v0.2.0: the v0.1.0 claim "wider window => higher hit rate" was an
+        artifact of counting late arrivals as hits.  Under strict accounting the
+        strict rate is flat-to-slightly-worse while the *issued* bytes and the
+        late fraction both go up -- i.e. a wider window buys arrival, not
+        readiness, and the cost is real."""
         base = dict(tokens=120, seed=7, predict_accuracy=1.0, accept_rate=1.0,
                     draft_len=2)
         w1 = Simulation(self.m, self.hw, SimCfg(**base, prefetch_steps=1)).run()
         w3 = Simulation(self.m, self.hw, SimCfg(**base, prefetch_steps=3)).run()
-        self.assertGreater(w3.hit_rate, w1.hit_rate)
+        self.assertGreater(w3.issued, w1.issued)
+        self.assertGreater(w3.late_requests, w1.late_requests)
+        self.assertGreater(w3.hit_rate_incl_late, w1.hit_rate_incl_late)
+        self.assertLessEqual(abs(w3.hit_rate - w1.hit_rate), 0.10)
+
+    def test_accounting_partitions_every_request(self):
+        r = Simulation(self.m, self.hw, self.s).run()
+        self.assertEqual(r.hit_requests + r.late_requests + r.miss_requests,
+                         r.expert_requests)
+        self.assertLessEqual(r.hit_rate, r.hit_rate_incl_late)
+        self.assertGreater(r.expert_requests, 0)
+
+    def test_time_axis_charges_every_wait(self):
+        """A read that was issued but had not landed must show up as stall time."""
+        m = ModelCfg(layers=4, experts=16, topk=2)
+        hw = HardwareCfg(vram_records=8, ram_records=16, ssd_bw_GBs=0.5)
+        r = Simulation(m, hw, SimCfg(tokens=40, seed=3, draft_len=2,
+                                     prefetch_steps=3, predict_accuracy=1.0)).run()
+        self.assertGreater(r.late_requests, 0)
+        self.assertGreater(r.stall_ms, 0)
+        # elapsed = compute + waits (stall and sync overlap, so this is a bound)
+        self.assertGreaterEqual(r.elapsed_ms + 1e-6, r.compute_ms)
+        self.assertLessEqual(max(r.stall_ms, r.sync_ms), r.elapsed_ms + 1e-6)
+
+    def test_promotion_reaches_the_bank(self):
+        r = Simulation(self.m, self.hw, self.s).run()
+        self.assertGreater(r.extra["promotions"], 0)
+        self.assertEqual(r.extra["residency"]["bank"], self.hw.vram_records)
 
     def test_window_has_a_bandwidth_limited_optimum(self):
         base = dict(tokens=120, seed=7, predict_accuracy=1.0, accept_rate=1.0,

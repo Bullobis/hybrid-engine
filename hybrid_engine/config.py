@@ -8,7 +8,7 @@ traced back to one line here.  Sources for the *shape* of the design:
   MiniMax-M2/README.md (230B total / 10B active), MiniMax-M2 technical report
   (62 layers, 256 experts, top-8, GQA 48/8, 192K context)
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass
@@ -73,17 +73,29 @@ class SimCfg:
     tokens: int = 200
     # Prefetch horizon in *steps ahead*; None => derive from MTP draft_len + 1.
     prefetch_steps: int = 0
-    predict_accuracy: float = 0.85  # router-lookahead predictor hit rate
+    # Router-lookahead predictor accuracy.  NOTE: exogenous knob -- it is an
+    # assumed probability, not a measurement, and 1.0 is an upper bound that no
+    # deployed predictor reaches.  Reports label it as `assumed` for this reason.
+    predict_accuracy: float = 0.85
     accept_rate: float = 0.80       # per-position speculative acceptance
     seed: int = 20261213
     # MTP / DFlash draft length: draft tokens verified in one forward pass.
     draft_len: int = 2
     # Step-to-step carry of routed experts (Magnitude reuse.rs "carry forward").
     # 0 = independent Zipf draws; 1 = strong locality across adjacent tokens.
-    route_inertia: float = 0.0
+    #
+    # v0.2.0: default changed 0.0 -> 0.55 to match TraceGenerator's default (the
+    # two used to disagree, so every conclusion inherited an unstated locality
+    # level).  Measured MoE traces do carry experts across adjacent tokens --
+    # that is precisely why magnitude's reuse.rs exists -- so 0.55 is the honest
+    # neutral setting; the inertia=0.0 negative result now lives in the phase
+    # diagram instead of being the default.
+    route_inertia: float = 0.55
     enable_prefetch: bool = True
     enable_reuse_ranking: bool = True
     enable_mtp: bool = True
+    # v0.2.0: HOST -> BANK promotion is a real background DMA, not a no-op.
+    enable_promotion: bool = True
     kv_mode: str = "full"           # "full" | "hybrid_linear" | "linear"
     kv_quant: str = "fp16"          # "fp16" | "mnn" (Key int4 + Value fp8)
     report_every: int = 0

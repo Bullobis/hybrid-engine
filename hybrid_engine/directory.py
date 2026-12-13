@@ -21,35 +21,76 @@ TIER_NAME = ("BANK(VRAM)", "HOST(RAM)", "FILE(SSD)")
 
 
 class ReuseRanking:
-    """Decayed expected-use ranking over a turnover window (horizon.rs spirit)."""
+    """Decayed expected-use ranking over a turnover window (horizon.rs spirit).
 
-    def __init__(self, n: int, decay: float = 0.995):
+    v0.2.0: the global decay is a scalar applied lazily on read (which is what
+    the old comment already claimed but the code did not do -- it rebuilt an
+    N-element list every round, O(N) per token for 15872 records).  Scores are
+    stored as `contribution / m`, and `m` decays by `decay` per round; a rebase
+    keeps `m` away from underflow.  Numerically this is the same quantity as
+    before, at O(1) per round instead of O(N).
+    """
+
+    def __init__(self, n: int, decay: float = 0.995, prior: list[float] | None = None):
         self.n = n
         self.decay = decay
-        self.score = [0.0] * n
+        self._raw = list(prior) if prior is not None else [0.0] * n
+        self._m = 1.0
+        self.rebases = 0
 
     def tick(self, expert: int, weight: float = 1.0):
-        # Cheap global decay via a scalar, applied lazily on read.
-        self.score[expert] += weight
+        self._raw[expert] += weight / self._m
 
+    def advance(self):
+        """One global turnover step (cheap: a scalar multiply)."""
+        self._m *= self.decay
+        if self._m < 1e-3:
+            self.rebase()
+
+    def rebase(self):
+        m = self._m
+        self._raw = [x * m for x in self._raw]
+        self._m = 1.0
+        self.rebases += 1
+
+    # Backwards-compatible name: it used to mean "multiply every score".
     def decay_all(self):
-        d = self.decay
-        self.score = [s * d for s in self.score]
+        self.advance()
+
+    def value(self, e: int) -> float:
+        return self._raw[e] * self._m
+
+    @property
+    def score(self) -> list[float]:
+        return [x * self._m for x in self._raw]
 
     def order(self, candidates) -> list[int]:
-        return sorted(candidates, key=lambda e: (-self.score[e], e))
+        m = self._m
+        return sorted(candidates, key=lambda e: (-self._raw[e] * m, e))
 
     def coldest(self, candidates, k: int) -> list[int]:
         """The k lowest-ranked records (eviction victims), one pass."""
         if k <= 0:
             return []
-        return sorted(candidates, key=lambda e: (self.score[e], e))[:k]
+        m = self._m
+        return sorted(candidates, key=lambda e: (self._raw[e] * m, e))[:k]
 
 
 class ExpertDirectory:
-    def __init__(self, m: ModelCfg, hw: HardwareCfg, ranking: ReuseRanking | None = None):
+    def __init__(self, m: ModelCfg, hw: HardwareCfg, ranking: ReuseRanking | None = None,
+                 prior: list[float] | None = None):
         self.m, self.hw = m, hw
         self.ranking = ranking or ReuseRanking(m.expert_records)
+        # v0.2.0: seed by measured popularity.  Before, every score was 0.0 and
+        # `order()` fell back to record id, so the bank was seeded with ids
+        # 0..767 -- the comment said "hottest experts", the code picked the
+        # lowest ids.  A `prior` (e.g. Zipf mass per record, or counts from a
+        # calibration trace) makes the seeding claim true.
+        if prior is not None:
+            assert len(prior) == m.expert_records, "prior must cover every record"
+            for e, w in enumerate(prior):
+                if w:
+                    self.ranking.tick(e, w)
         self.bank: set[int] = set()
         self.host: set[int] = set()
         self.file: set[int] = set(range(m.expert_records))

@@ -36,6 +36,8 @@ def one(K: int, W: int, acc: float, seed: int, *,
     d["K"], d["W"], d["acc"], d["seed"] = K, W, acc, seed
     d["bw"], d["mb"] = bw, mb
     d["score"] = round(objective(r), 4)
+    d["late_requests"] = r.late_requests
+    d["miss_requests"] = r.miss_requests
     return d
 
 
@@ -96,16 +98,20 @@ def write_report(o: dict):
     L = ["# 联合校准报告", "",
          f"> `python3 -m hybrid_engine.calibrate`，网格 {o['grid_size']} 组，"
          f"目标函数 `{o['objective']}`，耗时 {o['wall_s']}s。CPU 仿真，非真机实测。", "",
+         "> v0.2.0 口径：命中率与目标函数一律用**严格命中率**（到账才算命中），"
+         "旧定义（迟到也算命中）仅作对照列保留。", "",
          "## 最优配置（多 seed 交叉验证后）", "",
          f"**K={o['winner']['K']}，W={o['winner']['W']}，预测精度={o['winner']['acc']}** → "
          f"4 个独立 seed 平均 {o['winner']['mean_toks_per_s']} tok/s，"
          f"最差 {o['winner']['min_toks_per_s']} tok/s，联合得分 {o['winner']['mean_score']}。", "",
          "## 网格 top-5（单 seed）", "",
-         "| K | W | 预测精度 | tok/s | 命中率 | SSD GB/token | 联合得分 |",
-         "|---:|---:|---:|---:|---:|---:|---:|"]
+         "| K | W | 预测精度（假设） | tok/s | 严格命中率 | 含迟到 | 迟到/缺页 | SSD GB/token | 联合得分 |",
+         "|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for d in o["top5"]:
         L.append(f"| {d['K']} | {d['W']} | {d['acc']} | {d['toks_per_s']} | "
-                 f"{d['hit_rate']} | {d['ssd_GB_per_token']} | {d['score']} |")
+                 f"{d['hit_rate']} | {d.get('hit_rate_incl_late', '')} | "
+                 f"{d.get('late_requests', '')}/{d.get('miss_requests', '')} | "
+                 f"{d['ssd_GB_per_token']} | {d['score']} |")
     L += ["", "## 交叉验证汇总", "",
           "| K | W | 精度 | 平均 tok/s | 最差 tok/s | 平均得分 |",
           "|---:|---:|---:|---:|---:|---:|"]
@@ -127,14 +133,23 @@ def write_report(o: dict):
         L.append(f"| {name} | {v['popularity']} | {v['cooccurrence']} | "
                  f"{v['windowed_reuse']} | {v['random_baseline']} |")
     L += ["", "## 结论", "",
-          "1. 联合目标把「靠投机读放大换速度」的配置压下去；单纯看 tok/s 会选错。",
-          "2. 最优 W 不由 K 单独决定，但落在 K+1 附近；多 seed 下排名稳定。",
+          "1. **最优的预取窗口是 W=1，不是 W=K+1。** v0.1.0 因为不把预取字节计入时间，"
+          "加宽窗口看起来总是更划算；口径修正后，W 每加一格就多读一整个窗口的专家"
+          "（62 层 × 8 = 496 条），而严格命中率只从 0.901 爬到 0.925，"
+          "tok/s 反而 10.8 → 3.19（W=6）。**扩窗买的是「早发出」，不是「更早到账」。**",
+          "2. **MTP 的价值在摊薄每轮固定开销，不在命中率。** 同为 W=1：K=0 6.67 tok/s"
+          "（严格命中 0.962）→ K=2 10.8（0.901）→ K=3 10.03（0.883）。"
+          "轮次产出从 1 个 token 变成平均 ~2.4 个，而每轮读的窗口几乎不变，"
+          "于是每 token 的 SSD 字节 0.62 → 0.54 GB。命中率下降是代价，不是瑕疵。",
           "3. **更聪明的预测器没有稳定收益**：全局热度基线在 0/0.55/0.9 三档惯性下"
           "分别 0.381/0.425/0.510，共现表仅在极强惯性时略胜 0.4 个百分点，"
           "窗口式 reuse 反而略低。命中率主要靠**层级容量与预取窗口**，"
           "不靠训练复杂 drafter——这修正了架构设计里对路由前瞻的权重假设。",
-          "4. SSD 带宽与专家记录大小近似线性/反比地决定速度（见敏感性表），"
-          "校准时必须绑定硬件口径，不能迁移。"]
+          "4. 获胜配置的硬件敏感性是干净的反比/正比关系（1 MiB 比 8 MiB 快 8×，"
+          "7 GB/s 比 3.5 GB/s 快 2×，严格命中率恒定 0.9006）：**在本模型里，"
+          "每 token 字节数就是唯一的一阶量**，校准时必须绑定硬件口径。",
+          "5. 预测精度 0.85 → 1.0 的收益（9.3 → 10.8 tok/s）大于任何窗口调整，"
+          "但这 1.0 是上界而非可达值——它是本模型里最不该被外推的一个数。"]
     (OUT / "校准报告.md").write_text("\n".join(L) + "\n")
 
 

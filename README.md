@@ -6,6 +6,8 @@
 
 > 这是调度/驻留策略原型，**不是** GPU kernel 实现，也不是三个上游引擎的 fork。上游 Rust/C++ 引擎需要 CUDA/Metal/Vulkan 与真实 NVMe 设备；本仓库把决定成败的那一层——「预取命中率 vs 投机读放大」——抽出来做成可测量、可复现的东西。
 
+> **v0.2.0 修了口径，结论因此变了。** 预取字节现在在 DMA 完成时刻才到账（v0.1.0 里它们不进时间轴），命中率拆成「严格 / 含迟到」两列。**最优窗口从 `W=K+1` 变成 `W=1`，MTP 从净负收益变成净正收益**。全部数字已按新口径重跑，逐条差异见 [CHANGELOG-v0.2.0.md](CHANGELOG-v0.2.0.md)。
+
 ## 快速开始
 
 无需安装依赖，Python 3.10+ 标准库即可。
@@ -14,7 +16,7 @@
 git clone https://github.com/Bullobis/hybrid-engine.git
 cd hybrid-engine
 python3 -m hybrid_engine.cli --help
-python3 -m hybrid_engine.cli test         # 26 条不变量 / 行为测试
+python3 -m hybrid_engine.cli test         # 33 条不变量 / 行为测试
 python3 -m hybrid_engine.cli run --K 2 --W 3 --bw 7 --mb 2
 python3 -m hybrid_engine.cli io-bench     # 真实 128 MB 文件的 uncached / cached 读 A/B
 python3 -m hybrid_engine.cli bench        # 39 组单因素扫描
@@ -48,13 +50,15 @@ RouterPredictor ──► PrefetchHorizon (W = K+1)
 
 模块与上游源码的逐行对应见 [架构设计.md](架构设计.md) 与 [源码阅读笔记.md](源码阅读笔记.md)。
 
-## 主要结论
+## 主要结论（v0.2.0 口径）
 
-1. **MTP 扩窗有前置条件。** 16 组纯硬件相图（SSD 1.5→14 GB/s、专家记录 1→8 MiB）中 `K=2,W=3` 全败，比值 0.84→0.91×；加入跨步路由局部性后 12 组中 5 组胜出，最高 **1.173×**。判据：`(相邻 token 专家复用度高) ∧ (带宽相对每轮专家读字节宽裕)`。这正是 Magnitude `reuse.rs` 的 carry-forward 与 MiniMax MTP 之间被忽略的耦合。
-2. **联合校准最优 `K=0, W=1, acc=1.0`**（5.74 tok/s、命中率 0.989，4 个独立 seed 排名稳定），覆盖单因素扫描得到的 `W=K+1=3`。目标函数为 `tok/s × hit_rate / SSD GB per token`。
-3. **预测器复杂度没有稳定收益**：全局热度基线 0.381/0.425/0.510，共现表与窗口式 reuse 均不显著胜出。命中率靠层级容量与预取窗口，不靠训练复杂 drafter。
-4. **冷专家一律 uncached**：仿真差异 ≤2%；真实 IO 中 64 个碎片化范围（512 KiB，6.05 ms）比连续 4 MiB（3.53 ms）还慢，证实对齐/合并是必需项。
-5. 最优配置约 **4.8× 无复用最坏情形上界**（0.841 tok/s）——命门在命中率，但命中率不是唯一指标。
+1. **预取窗口该是 W=1，不是 W=K+1。** 口径修正后，W 每加一格就多读一整个窗口（62 层 × top-8 = 496 条 × 8 MiB ≈ 4 GB），而严格命中率只从 0.901 爬到 0.925，tok/s 从 10.8 掉到 3.19（W=6）。**扩窗买到的是「早发出」，不是「更早到账」**——v0.1.0 之所以推荐 W=3，是因为发出的字节不计时。
+2. **MTP 的价值是摊薄每轮固定开销，不是提高命中率。** 同为 W=1：K=0 → 6.67 tok/s（严格命中 0.962，0.62 GB/token）；K=2 → **10.8**（0.901，0.54）；K=3 → 10.03（0.883）。每轮产出从 1 个 token 变成 ~2.4 个，而每轮读的窗口不变。命中率下降是代价。
+3. **v0.1.0 的命中率整体虚高 11–16 个百分点。** 旧口径把「已发出但还没到账」既算命中又算停顿。命中率 0.989 严格算下来是 0.773 量级；`calibrate.py` 的目标函数分子用的正是这个被抬高的数。
+4. **预测器复杂度没有稳定收益**（未变）：全局热度基线 0.381/0.425/0.510，共现表仅在极强惯性时高 0.4 个百分点，窗口式 reuse 反而略低。命中率靠层级容量与预取窗口，不靠训练复杂 drafter。
+5. **冷专家一律 uncached**（判据未变，证据换了）：仿真里 uncached 与 mmap 差异 ≤2%（严格命中率完全相同，0.914）——预取读的是从未读过的块，页缓存帮不上。真实 IO 上，v0.1.0 那组「uncached 1585 MB/s」其实跑在 `/tmp` 的页缓存上（新加的自检显示 `DONTNEED` 在该文件系统上不生效，冷读 = 热读 0.04 ms）。换到 `/home/user`（自检通过）重测：4 MiB 连续读 17.6 ms / 4 次 syscall，512 KiB 碎片读 78.7 ms / 128 次——**字节少 8 倍却慢 4.5 倍**，合并的收益来自系统调用次数，这条判据成立，绝对 MB/s 不外推。
+6. **MTP 和窗口宽度是两件事。** 两边都取 W=1 时，K=2 在惯性 >0 的 8 组配置里全胜（1.56–1.77×）；惯性=0 时小负（0.82×）。见 [相图报告.md](相图报告.md) 的「分离变量」表。
+7. 最优配置 **10.8 tok/s ≈ 12.8× 无复用最坏情形上界**（0.841 tok/s）。倍数比 v0.1.0 的 4.8× 更高，不是因为更快，而是因为 MTP 让每个 token 摊销的读更少——**倍数本身不是指标，每 token 字节数才是**。
 
 ## 报告与原始数据
 
@@ -63,13 +67,16 @@ RouterPredictor ──► PrefetchHorizon (W = K+1)
 | [架构设计.md](架构设计.md) | 分层方案、4 个硬冲突、5 步落地路线、第二轮实测修正 |
 | [源码阅读笔记.md](源码阅读笔记.md) | 三项目逐模块阅读记录 + 一手源码行号 |
 | [源码取证清单.md](源码取证清单.md) | 全仓关键词取证（Magnitude 引擎 932,114 行、MNN LLM 引擎 71,623 行） |
-| [第二轮进展.md](第二轮进展.md) | 真实 IO 实测、联合校准、对第一轮的修正清单 |
+| [第二轮进展.md](第二轮进展.md) | 真实 IO 实测、联合校准、对第一轮的修正清单（v0.1.0 口径） |
+| [CHANGELOG-v0.2.0.md](CHANGELOG-v0.2.0.md) | v0.2.0 七处修复、修前修后对照、仍存在的局限 |
 | [基准报告.md](基准报告.md) · [校准报告.md](校准报告.md) · [相图报告.md](相图报告.md) | 三组实验报告 |
-| `benchmark_results.json` · `calibration_results.json` · `phase_results.json` | 全部原始结果 |
+| `benchmark_results.json` · `calibration_results.json` · `phase_results.json` · `io_results.json` | 全部原始结果（含两个文件系统的 IO 实测与页缓存自检） |
 
 ## 状态与限制
 
 - 所有基准为 **CPU 事件驱动仿真**（固定 seed、参数见 `hybrid_engine/config.py`）；**没有真机 GPU/NVMe tok/s 实测**，绝对数字不可与官方基准直接比较，趋势与相对关系才有意义。
+- `compute_ms` 仍是 `active_params × 0.25 B / vram_bw` 的参数化估算，MTP 多验一个位置的代价仍是固定 `+20%/token`；这两个假设**没有被本仓库实测**，它们的真值需要真内核才能得到。
+- `predict_accuracy` 是外生旋钮，`1.0` 是上界而非可达值——凡是 `acc=1.0` 的行都该这样读。
 - `io-bench` 跑在普通文件系统上，用于验证读路径语义与合并收益，不外推 SSD 规格；`O_DIRECT` 在 Python 无法保证缓冲对齐时安全回退到 `pread + posix_fadvise(DONTNEED)`，并如实记录回退。
 - 没有新写 CUDA/Metal kernel（只有 CPU 参考实现）、没有把 MNN 接成 Magnitude 权重后端、没有训练 drafter；相图用单 seed，成立条件边界需在真机路由轨迹上复核。
 - 本仓库**不包含**任何上游源码快照；三方代码仅引用与致谢，见 [NOTICE.md](NOTICE.md)。

@@ -33,7 +33,6 @@ def main():
     all_rows = []
     m0 = ModelCfg()
     hw0 = HardwareCfg()
-    s0 = SimCfg(tokens=120, seed=20261213)
 
     def build(patch):
         m, hw, s = ModelCfg(), HardwareCfg(), SimCfg(tokens=120, seed=20261213)
@@ -91,6 +90,9 @@ def write_report(meta, rows):
         "# 三项目结合原型 · 基准报告", "",
         "> 由 `python3 -m hybrid_engine.benchmark` 生成，纯 CPU 事件驱动仿真，"
         "非真实 GPU/NVMe 实测。所有参数见 `hybrid_engine/config.py`。", "",
+        "> v0.2.0 口径：预取字节在其 DMA 完成时才到账，未按时到账的请求计入「迟到」，"
+        "**不计入严格命中率**；`含迟到命中率` 是 v0.1.0 的旧定义，仅用于对照。"
+        "`预测精度` 是外生假设值，不是测量值。", "",
         "## 模型与硬件口径", "",
         f"- 模型：{meta['model']['layers']} 层 × {meta['model']['experts_per_layer']} 专家"
         f" = {meta['model']['expert_records']} 条专家记录，top-{meta['model']['topk']}，"
@@ -109,14 +111,16 @@ def write_report(meta, rows):
     for g in ("prefetch_window", "ssd_policy", "expert_bytes", "mtp_draft_len"):
         b = best(g)
         lines.append(f"- **{g}** 最优：`{b['case']}` → {b['toks_per_s']} tok/s，"
-                     f"命中率 {b['hit_rate']}，SSD {b['ssd_GB_per_token']} GB/token")
+                     f"严格命中率 {b['hit_rate']}（含迟到 {b['hit_rate_incl_late']}），"
+                     f"SSD {b['ssd_GB_per_token']} GB/token")
     lines += ["", "## 分组明细", ""]
     for g in ("prefetch_window", "ssd_policy", "expert_bytes", "mtp_draft_len"):
         lines += [f"### {g}", "",
-                  "| 用例 | tok/s | 命中率 | SSD GB/token | 预取发出 | 作废 |",
-                  "|---|---:|---:|---:|---:|---:|"]
+                  "| 用例 | tok/s | 严格命中率 | 含迟到命中率 | 迟到/缺页请求 | SSD GB/token | 预取发出 | 作废 |",
+                  "|---|---:|---:|---:|---:|---:|---:|---:|"]
         for r in [x for x in rows if x["group"] == g]:
             lines.append(f"| {r['case']} | {r['toks_per_s']} | {r['hit_rate']} | "
+                         f"{r['hit_rate_incl_late']} | {r['late_requests']}/{r['miss_requests']} | "
                          f"{r['ssd_GB_per_token']} | {r['issued']} | {r['wasted']} |")
         lines.append("")
     lines += ["## KV 状态占用（GiB）", "",

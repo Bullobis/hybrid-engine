@@ -36,8 +36,7 @@ def dequant(src: bytes, size: int, scale: float, zero: float,
     elif quant_bit == 3:
         bitpos = bit_offset * 3
         for _ in range(size):
-            r = bitpos % 8
-            shift = 8 - 3 - r
+            shift = 8 - 3 - (bitpos % 8)
             if shift < 0:
                 v = ((src[bitpos // 8] << (-shift)) |
                      (src[bitpos // 8 + 1] >> (8 + shift))) & 7
@@ -102,7 +101,7 @@ def make_packed(values: list[int], quant_bit: int) -> bytes:
             out[i // 4] |= (v & 3) << (6 - 2 * (i % 4))
         elif quant_bit == 3:
             p = i * 3
-            r, shift = p % 8, 8 - 3 - (p % 8)
+            shift = 8 - 3 - (p % 8)
             if shift < 0:
                 out[p // 8] |= (v & 7) >> (-shift)
                 out[p // 8 + 1] |= (v & ((1 << (-shift)) - 1)) << (8 + shift)

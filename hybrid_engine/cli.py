@@ -2,7 +2,7 @@
 from __future__ import annotations
 import argparse, json, sys
 from .config import ModelCfg, HardwareCfg, SimCfg
-from .sim import Simulation, run
+from .sim import Simulation
 
 
 def cmd_test(args):
@@ -20,7 +20,7 @@ def cmd_run(args):
     s = SimCfg(tokens=args.tokens, seed=args.seed, draft_len=args.K,
                prefetch_steps=args.W, predict_accuracy=args.acc,
                accept_rate=args.accept, kv_mode=args.kv_mode,
-               kv_quant=args.kv_quant)
+               kv_quant=args.kv_quant, route_inertia=args.inertia)
     d = Simulation(m, hw, s).run().as_dict()
     print(json.dumps(d, ensure_ascii=False, indent=2))
     return 0
@@ -65,7 +65,9 @@ def main(argv=None):
     r.add_argument("--seed", type=int, default=20261213)
     r.add_argument("--K", type=int, default=2, help="MTP 草稿长度")
     r.add_argument("--W", type=int, default=0, help="预取步数，0=K+1")
-    r.add_argument("--acc", type=float, default=0.85, help="路由预测精度")
+    r.add_argument("--acc", type=float, default=0.85, help="路由预测精度（外生假设值）")
+    r.add_argument("--inertia", type=float, default=0.55,
+                   help="跨步路由局部性，0=独立 Zipf")
     r.add_argument("--accept", type=float, default=0.80, help="投机接受率")
     r.add_argument("--bw", type=float, default=3.5, help="SSD GB/s")
     r.add_argument("--mb", type=int, default=8, help="专家记录 MiB")
