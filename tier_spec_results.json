@@ -1,0 +1,38 @@
+[
+  {
+    "spec": 0,
+    "tok_per_s": 504.869,
+    "new_tokens": 96.0,
+    "ssd_MB_per_token": 0.161,
+    "preads_per_token": 1.38,
+    "target_forwards": 96.0,
+    "accept": null
+  },
+  {
+    "spec": 2,
+    "tok_per_s": 650.638,
+    "new_tokens": 97.0,
+    "ssd_MB_per_token": 0.223,
+    "preads_per_token": 1.67,
+    "target_forwards": 44.0,
+    "accept": 0.628
+  },
+  {
+    "spec": 4,
+    "tok_per_s": 565.246,
+    "new_tokens": 97.0,
+    "ssd_MB_per_token": 0.332,
+    "preads_per_token": 1.95,
+    "target_forwards": 39.0,
+    "accept": 0.396
+  },
+  {
+    "spec": 6,
+    "tok_per_s": 702.136,
+    "new_tokens": 97.0,
+    "ssd_MB_per_token": 0.304,
+    "preads_per_token": 1.61,
+    "target_forwards": 27.0,
+    "accept": 0.464
+  }
+]

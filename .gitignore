@@ -1,9 +1,6 @@
 __pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-build/
-dist/
-.DS_Store
-*.bin
-*.index.json
+*.pyc
+models/*.ckpt.npz
+models/*.ckpt.tok.json
+models/*.fp32.npz
+logs/

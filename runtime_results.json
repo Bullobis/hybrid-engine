@@ -1,0 +1,312 @@
+{
+  "model": "models/tiny_moe.hbe",
+  "prompt": "static int ",
+  "n": 96,
+  "parity": {
+    "max_abs_logit_diff": 0.0,
+    "steps_compared": 25,
+    "diverged": false
+  },
+  "speed": {
+    "resident": {
+      "tok_per_s": 1410.499,
+      "target_tokens_per_s": 1557.426,
+      "target_forwards": 96.0,
+      "target_tokens": 106.0,
+      "drafted": 0.0,
+      "accepted": 0.0,
+      "new_tokens": 96.0,
+      "wall_s": 0.068,
+      "load_s": 0.008,
+      "text": "static int inputDim = input->host<int8_t>();\n        if (mInputs.size() == 1) {\n                           "
+    },
+    "stream": {
+      "tok_per_s": 1225.084,
+      "target_tokens_per_s": 1352.697,
+      "target_forwards": 96.0,
+      "target_tokens": 106.0,
+      "drafted": 0.0,
+      "accepted": 0.0,
+      "new_tokens": 96.0,
+      "wall_s": 0.078,
+      "load_s": 0.005,
+      "store": {
+        "dev_hit": 564.0,
+        "host_hit": 0.0,
+        "ssd_read": 19.0,
+        "ssd_bytes": 2101248.0,
+        "preads": 14.0,
+        "read_ms": 0.334,
+        "dequant_ms": 4.351,
+        "evictions_dev": 0.0,
+        "evictions_host": 0.0
+      },
+      "ssd_MB_per_token": 0.022,
+      "preads_per_token": 0.15,
+      "read_ms_per_token": 0.0,
+      "text": "static int inputDim = input->host<int8_t>();\n        if (mInputs.size() == 1) {\n                           "
+    },
+    "stream+spec2": {
+      "tok_per_s": 1264.196,
+      "target_tokens_per_s": 1824.612,
+      "target_forwards": 44.0,
+      "target_tokens": 140.0,
+      "drafted": 86.0,
+      "accepted": 54.0,
+      "new_tokens": 97.0,
+      "wall_s": 0.077,
+      "load_s": 0.009,
+      "accept_rate": 0.628,
+      "store": {
+        "dev_hit": 387.0,
+        "host_hit": 0.0,
+        "ssd_read": 20.0,
+        "ssd_bytes": 2211840.0,
+        "preads": 15.0,
+        "read_ms": 0.337,
+        "dequant_ms": 4.685,
+        "evictions_dev": 0.0,
+        "evictions_host": 0.0
+      },
+      "ssd_MB_per_token": 0.023,
+      "preads_per_token": 0.15,
+      "read_ms_per_token": 0.0,
+      "text": "static int inputDim = input->host<int8_t>();\n        if (mInputs.size() == 1) {\n                            "
+    },
+    "stream+spec4": {
+      "tok_per_s": 1014.518,
+      "target_tokens_per_s": 2070.871,
+      "target_forwards": 39.0,
+      "target_tokens": 198.0,
+      "drafted": 149.0,
+      "accepted": 59.0,
+      "new_tokens": 97.0,
+      "wall_s": 0.096,
+      "load_s": 0.009,
+      "accept_rate": 0.396,
+      "store": {
+        "dev_hit": 404.0,
+        "host_hit": 0.0,
+        "ssd_read": 24.0,
+        "ssd_bytes": 2654208.0,
+        "preads": 18.0,
+        "read_ms": 0.455,
+        "dequant_ms": 5.173,
+        "evictions_dev": 0.0,
+        "evictions_host": 0.0
+      },
+      "ssd_MB_per_token": 0.027,
+      "preads_per_token": 0.19,
+      "read_ms_per_token": 0.0,
+      "text": "static int inputDim = input->host<int8_t>();\n        if (mInputs.size() == 1) {\n                            "
+    },
+    "stream+spec6": {
+      "tok_per_s": 1172.789,
+      "target_tokens_per_s": 2297.215,
+      "target_forwards": 27.0,
+      "target_tokens": 190.0,
+      "drafted": 153.0,
+      "accepted": 71.0,
+      "new_tokens": 97.0,
+      "wall_s": 0.083,
+      "load_s": 0.009,
+      "accept_rate": 0.464,
+      "store": {
+        "dev_hit": 307.0,
+        "host_hit": 0.0,
+        "ssd_read": 22.0,
+        "ssd_bytes": 2433024.0,
+        "preads": 17.0,
+        "read_ms": 0.415,
+        "dequant_ms": 4.608,
+        "evictions_dev": 0.0,
+        "evictions_host": 0.0
+      },
+      "ssd_MB_per_token": 0.025,
+      "preads_per_token": 0.18,
+      "read_ms_per_token": 0.0,
+      "text": "static int inputDim = input->host<int8_t>();\n        if (mInputs.size() == 1) {\n                            "
+    }
+  },
+  "tier_sweep": [
+    {
+      "dev_records": 2,
+      "host_mb": 1,
+      "tok_per_s": 502.178,
+      "ssd_MB_per_token": 0.161,
+      "preads_per_token": 1.38,
+      "dev_hit": 0.0,
+      "host_hit": 443.0,
+      "evictions_dev": 581.0,
+      "evictions_host": 131.0
+    },
+    {
+      "dev_records": 2,
+      "host_mb": 4,
+      "tok_per_s": 513.434,
+      "ssd_MB_per_token": 0.022,
+      "preads_per_token": 0.15,
+      "dev_hit": 0.0,
+      "host_hit": 564.0,
+      "evictions_dev": 581.0,
+      "evictions_host": 0.0
+    },
+    {
+      "dev_records": 2,
+      "host_mb": 12,
+      "tok_per_s": 515.427,
+      "ssd_MB_per_token": 0.022,
+      "preads_per_token": 0.15,
+      "dev_hit": 0.0,
+      "host_hit": 564.0,
+      "evictions_dev": 581.0,
+      "evictions_host": 0.0
+    },
+    {
+      "dev_records": 4,
+      "host_mb": 1,
+      "tok_per_s": 431.707,
+      "ssd_MB_per_token": 0.161,
+      "preads_per_token": 1.38,
+      "dev_hit": 0.0,
+      "host_hit": 443.0,
+      "evictions_dev": 579.0,
+      "evictions_host": 131.0
+    },
+    {
+      "dev_records": 4,
+      "host_mb": 4,
+      "tok_per_s": 541.845,
+      "ssd_MB_per_token": 0.022,
+      "preads_per_token": 0.15,
+      "dev_hit": 0.0,
+      "host_hit": 564.0,
+      "evictions_dev": 579.0,
+      "evictions_host": 0.0
+    },
+    {
+      "dev_records": 4,
+      "host_mb": 12,
+      "tok_per_s": 539.316,
+      "ssd_MB_per_token": 0.022,
+      "preads_per_token": 0.15,
+      "dev_hit": 0.0,
+      "host_hit": 564.0,
+      "evictions_dev": 579.0,
+      "evictions_host": 0.0
+    },
+    {
+      "dev_records": 8,
+      "host_mb": 1,
+      "tok_per_s": 884.46,
+      "ssd_MB_per_token": 0.136,
+      "preads_per_token": 1.16,
+      "dev_hit": 409.0,
+      "host_hit": 56.0,
+      "evictions_dev": 166.0,
+      "evictions_host": 109.0
+    },
+    {
+      "dev_records": 8,
+      "host_mb": 4,
+      "tok_per_s": 914.947,
+      "ssd_MB_per_token": 0.022,
+      "preads_per_token": 0.15,
+      "dev_hit": 407.0,
+      "host_hit": 157.0,
+      "evictions_dev": 168.0,
+      "evictions_host": 0.0
+    },
+    {
+      "dev_records": 8,
+      "host_mb": 12,
+      "tok_per_s": 917.451,
+      "ssd_MB_per_token": 0.022,
+      "preads_per_token": 0.15,
+      "dev_hit": 407.0,
+      "host_hit": 157.0,
+      "evictions_dev": 168.0,
+      "evictions_host": 0.0
+    },
+    {
+      "dev_records": 12,
+      "host_mb": 1,
+      "tok_per_s": 1071.383,
+      "ssd_MB_per_token": 0.079,
+      "preads_per_token": 0.67,
+      "dev_hit": 497.0,
+      "host_hit": 17.0,
+      "evictions_dev": 74.0,
+      "evictions_host": 60.0
+    },
+    {
+      "dev_records": 12,
+      "host_mb": 4,
+      "tok_per_s": 1097.317,
+      "ssd_MB_per_token": 0.022,
+      "preads_per_token": 0.15,
+      "dev_hit": 496.0,
+      "host_hit": 68.0,
+      "evictions_dev": 75.0,
+      "evictions_host": 0.0
+    },
+    {
+      "dev_records": 12,
+      "host_mb": 12,
+      "tok_per_s": 1081.841,
+      "ssd_MB_per_token": 0.022,
+      "preads_per_token": 0.15,
+      "dev_hit": 496.0,
+      "host_hit": 68.0,
+      "evictions_dev": 75.0,
+      "evictions_host": 0.0
+    },
+    {
+      "dev_records": 24,
+      "host_mb": 1,
+      "tok_per_s": 1347.389,
+      "ssd_MB_per_token": 0.022,
+      "preads_per_token": 0.15,
+      "dev_hit": 564.0,
+      "host_hit": 0.0,
+      "evictions_dev": 0.0,
+      "evictions_host": 10.0
+    },
+    {
+      "dev_records": 24,
+      "host_mb": 4,
+      "tok_per_s": 1307.704,
+      "ssd_MB_per_token": 0.022,
+      "preads_per_token": 0.15,
+      "dev_hit": 564.0,
+      "host_hit": 0.0,
+      "evictions_dev": 0.0,
+      "evictions_host": 0.0
+    },
+    {
+      "dev_records": 24,
+      "host_mb": 12,
+      "tok_per_s": 1288.293,
+      "ssd_MB_per_token": 0.022,
+      "preads_per_token": 0.15,
+      "dev_hit": 564.0,
+      "host_hit": 0.0,
+      "evictions_dev": 0.0,
+      "evictions_host": 0.0
+    }
+  ],
+  "quant": {
+    "main": {
+      "max_abs_weight_error": 0.002288609743118286,
+      "max_rel_weight_error": 0.00384,
+      "max_abs_logit_diff": 0.04188394546508789,
+      "argmax_agree_positions": "11/11"
+    },
+    "draft": {
+      "max_abs_weight_error": 0.0013238675892353058,
+      "max_rel_weight_error": 0.00328,
+      "max_abs_logit_diff": 0.05214369297027588,
+      "argmax_agree_positions": "11/11"
+    }
+  }
+}
