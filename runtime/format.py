@@ -97,6 +97,20 @@ class Writer:
                               "offset": off, "nbytes": a.nbytes}
         self.pos = off + a.nbytes
 
+    def write_f16(self, name: str, arr):
+        """Embedding table: bf16 -> f16 is lossless (f16 has 10 mantissa bits vs
+        bf16's 7) and costs 2 bytes/elem, so it beats block-int8 for a tensor
+        that every token touches but never streams."""
+        import numpy as np
+        a = np.ascontiguousarray(arr, dtype=np.float16)
+        self.pos = _align(self.pos)
+        self._pad_to(self.pos)
+        off = self.f.tell()
+        self.f.write(a.tobytes())
+        self.offsets[name] = {"dtype": "f16", "shape": list(a.shape),
+                              "offset": off, "nbytes": a.nbytes}
+        self.pos = off + a.nbytes
+
     def write_quant(self, name: str, codes, scales, zeros, shape, block: int):
         """codes: uint8 view of int8 codes, shape = logical (out, in)."""
         import numpy as np

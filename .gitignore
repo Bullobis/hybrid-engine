@@ -4,3 +4,5 @@ models/*.ckpt.npz
 models/*.ckpt.tok.json
 models/*.fp32.npz
 logs/
+models/qwen05b.hbe
+models/*.hbe.tmp

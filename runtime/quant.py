@@ -37,7 +37,7 @@ def dequant_into(codes: np.ndarray, scales: np.ndarray, zeros: np.ndarray,
     if out is None:
         out = np.empty(shape, dtype=np.float32)
     c = codes.view(np.uint8)
-    q = c.reshape(out_r, nb, block).astype(np.float32)
+    q = c.reshape(out_r, nb, block)          # keep uint8; numpy upcasts in the product
     s = scales.reshape(out_r, nb)
     z = zeros.reshape(out_r, nb)
     out[...] = (q * s[..., None] + z[..., None]).reshape(out_r, in_r)

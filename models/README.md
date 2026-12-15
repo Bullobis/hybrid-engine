@@ -7,6 +7,7 @@
 |---|---|---|
 | `tiny_moe.hbe` + `.tok.json` | ≈ 4.8 MB | 主模型：3 层 / 8 专家 / top-2 / d=128 / 词表 159 |
 | `draft.hbe` + `.tok.json` | ≈ 0.3 MB | 草稿模型：1 层 / 单专家（退化为稠密 FFN）/ d=64 |
+| `qwen05b.hbe` + `.tokenizer.json` | ≈ 720 MB | **真模型**：Qwen2.5-0.5B-Instruct，494 M 参数。**不随仓库分发**（超 100 MB） |
 
 ## 它们是什么
 
@@ -32,6 +33,20 @@ python3 -m runtime.train --steps 900 --bs 16 --seq 96 --lr 4e-3 \
 ```
 
 `*.ckpt.npz` 是训练中途的 fp32 权重快照，用于断点重来，不随仓库分发（`.gitignore`）。
+
+## 真模型：qwen05b.hbe
+
+不提交（720 MB），一条命令、15 秒就能从 HF 原始权重生成，tokenizer 已随仓库给出：
+
+```sh
+HF_ENDPOINT=https://hf-mirror.com python3 -c "
+from huggingface_hub import snapshot_download
+snapshot_download('Qwen/Qwen2.5-0.5B-Instruct', local_dir='qwen')"
+python3 -m runtime.convert_qwen --src qwen --out models/qwen05b --block 32
+python3 -m runtime.chat --prompt "你好，请用一句话介绍你自己。"
+```
+
+容器构成：层权重 int8（块 32）+ 嵌入 f16（bf16→f16 无损）+ 每层张量连续排列。
 
 ## 超参
 

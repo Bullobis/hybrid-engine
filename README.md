@@ -64,29 +64,61 @@ RouterPredictor ──► PrefetchHorizon (W = K+1)
 6. **MTP 和窗口宽度是两件事。** 两边都取 W=1 时，K=2 在惯性 >0 的 8 组配置里全胜（1.56–1.77×）；惯性=0 时小负（0.82×）。见 [相图报告.md](相图报告.md) 的「分离变量」表。
 7. 最优配置 **10.8 tok/s ≈ 12.8× 无复用最坏情形上界**（0.841 tok/s）。倍数比 v0.1.0 的 4.8× 更高，不是因为更快，而是因为 MTP 让每个 token 摊销的读更少——**倍数本身不是指标，每 token 字节数才是**。
 
-## 两条腿：策略仿真 + 真实运行时
+## 三条腿：策略仿真 + 假模型 + 真模型
 
 上面这些结论全部来自 `hybrid_engine/`——**离线仿真**，用公式代替硬件，所以能扫 39 组参数、
 画相图，但它跑不出一个 token。
 
-`runtime/` 是 v1.0.0 新加的**真引擎**：真权重点盘、真 `pread`、真 int8 反量化 GEMM、
-真 KV cache、真 token 循环、真投机验证与 KV 回滚。没有 GPU、没有 PyTorch，全部手写 numpy
-（前向与反传都手写，反传用数值梯度逐项校验过）。
+`runtime/` 是**真引擎**：真权重点盘、真 `pread`、真 int8 反量化 GEMM、真 KV cache、
+真 token 循环、真投机验证与 KV 回滚。没有 GPU、没有 PyTorch，前向与反传全部手写 numpy。
+
+它跑两个模型，用途不同：
+
+| 模型 | 参数 | 用途 |
+|---|---|---|
+| `tiny_moe`（自训） | 2.6 M | 验证 token 循环、KV、投机回滚、MoE 专家流式的**装置** |
+| **Qwen2.5-0.5B-Instruct** | 494 M | 真的能对话。GQA / RoPE / SwiGLU / 151936 词表，logits 与 transformers 对齐 |
+
+精度不是一刀切：**transformer 层用 int8 块量化（块 32），embedding/lm_head 用 f16**
+（bf16→f16 无损）。第一版把嵌入也压成 int8，它把 `1+1=` 答成 `3`——细节见
+[Qwen实测.md §1.5](Qwen实测.md)。
+
+Qwen 那条是"能不能真的用"的答案：
 
 ```sh
-python3 -m runtime.cli inspect  --model models/tiny_moe.hbe    # 容器与张量清单
+HF_ENDPOINT=https://hf-mirror.com python3 -c "
+from huggingface_hub import snapshot_download
+snapshot_download('Qwen/Qwen2.5-0.5B-Instruct', local_dir='qwen')"
+python3 -m runtime.convert_qwen --src qwen --out models/qwen05b   # 15 秒，556 MB int8
+python3 -m runtime.chat --prompt "用一句话解释什么是 MoE。" --n 40
+```
+
+```
+混合专家模型（MoE）是一种将多个专家的知识和经验进行融合和优化的模型。
+prefill 4.9s | 22 tok in 22.1s = 0.99 tok/s
+```
+
+2 核、4 GB、无 GPU。三个 prompt 与 transformers fp32 逐 logits 对照：**argmax 全对**、
+全词表最大偏差 0.45（int8 块量化造成，不是实现误差）；同一组 token id 下贪心生成
+**24 个 token 里前 22 个逐位相同**。细节、量化块的三档精度曲线、容量扫描见
+[Qwen实测.md](Qwen实测.md)。
+
+小模型那条仍在，用来做投机解码与 MoE 专家分层的实验：
+
+```sh
+python3 -m runtime.cli inspect  --model models/tiny_moe.hbe
 python3 -m runtime.cli generate --prompt "static int " --n 200 --spec 4
-python3 -m runtime.cli bench    --runs 3 --spec 2 4 6          # resident / stream / spec
-python3 -m runtime.cli parity   --steps 24                     # 流式 vs 常驻 logits
-python3 -m unittest discover -s tests -v                       # 9 条运行时 + 33 条仿真
+python3 -m runtime.cli bench    --runs 3 --spec 2 4 6
+python3 -m runtime.cli parity   --steps 24
+python3 -m unittest discover -s tests -v      # 9 条运行时 + 33 条仿真
 ```
 
 两种执行模式跑的是**同一份 `forward` 代码**，差别只有一个参数：训练传权重字典，
-推理传 `TieredStore`。所以「流式不改变算术」是结构保证，不是声称——`parity` 子命令
-会打印流式与常驻的 logits 最大偏差（实测 0.0）。
+推理传 `TieredStore`。所以「流式不改变算术」是结构保证，不是声称——`parity` 会打印
+流式与常驻 logits 的最大偏差（实测 0.0）。
 
-设计取舍、HBEM 容器格式、记账口径与已知边界见 [运行时设计.md](运行时设计.md)，
-实测数字见 [运行时报告.md](运行时报告.md)。
+设计取舍、容器格式、记账口径见 [运行时设计.md](运行时设计.md)，实测数字见
+[运行时报告.md](运行时报告.md)。
 
 ## 报告与原始数据
 
@@ -96,10 +128,11 @@ python3 -m unittest discover -s tests -v                       # 9 条运行时 
 | [源码阅读笔记.md](源码阅读笔记.md) | 三项目逐模块阅读记录 + 一手源码行号 |
 | [源码取证清单.md](源码取证清单.md) | 全仓关键词取证（Magnitude 引擎 932,114 行、MNN LLM 引擎 71,623 行） |
 | [第二轮进展.md](第二轮进展.md) | 真实 IO 实测、联合校准、对第一轮的修正清单（v0.1.0 口径） |
+| [Qwen实测.md](Qwen实测.md) | 真模型：与 transformers 的 logits 对照、层流式容量扫描、0.6 tok/s 的来源 |
 | [运行时设计.md](运行时设计.md) | 真引擎的取舍、模型超参、HBEM 容器、三级驻留、投机回滚、记账口径 |
 | [运行时报告.md](运行时报告.md) | 真机实测：常驻/流式/投机的 tok/s、每 token 字节、容量扫描、量化误差 |
 | [对比与取舍.md](对比与取舍.md) | 仿真层与真引擎各自答什么问题，以及这一轮把哪些「坏」改掉了 |
-| `runtime_results.json` | 运行时全部原始结果 |
+| `runtime_results.json` · `tier_spec_results.json` · `qwen_tier_results.json` | 运行时全部原始结果 |
 | [基准报告.md](基准报告.md) · [校准报告.md](校准报告.md) · [相图报告.md](相图报告.md) | 三组实验报告 |
 | `benchmark_results.json` · `calibration_results.json` · `phase_results.json` · `io_results.json` | 全部原始结果（含两个文件系统的 IO 实测与页缓存自检） |
 
