@@ -297,12 +297,16 @@ class Qwen2:
         return lg
 
     def generate(self, ids, max_new=64, temperature=0.0, rng=None, eos=151645,
-                 on_token=None, repetition_penalty=1.0, top_k=0, top_p=0.0):
+                 on_token=None, repetition_penalty=1.0, top_k=0, top_p=0.0,
+                 kv=None, seen_ids=None):
+        """`kv` continues an existing conversation (the new tokens are appended to
+        it at `pos0 = len(kv[0]['k'])`); `seen_ids` widens the repetition window
+        to the whole history.  The returned stats carry the updated `kv`."""
         rng = rng or np.random.default_rng(0)
         t0 = time.perf_counter()
-        logits, kv = self.forward(ids, last_only=True)
+        logits, kv = self.forward(ids, kv, last_only=True)
         out = list(ids)
-        seen = set(ids)
+        seen = set(ids) if seen_ids is None else set(seen_ids) | set(ids)
         prefill_s = time.perf_counter() - t0
         for _ in range(max_new):
             lg = logits[-1]
@@ -327,4 +331,5 @@ class Qwen2:
         return out, {"prefill_s": prefill_s, "wall_s": dt,
                      "new_tokens": len(out) - len(ids),
                      "tok_per_s": (len(out) - len(ids)) / max(dt - prefill_s, 1e-9),
-                     "store": self.store.report()}
+                     "store": self.store.report(), "kv": kv,
+                     "new_ids": out[len(ids):]}

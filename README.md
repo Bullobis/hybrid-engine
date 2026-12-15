@@ -91,6 +91,7 @@ from huggingface_hub import snapshot_download
 snapshot_download('Qwen/Qwen2.5-0.5B-Instruct', local_dir='qwen')"
 python3 -m runtime.convert_qwen --src qwen --out models/qwen05b   # 15 秒，556 MB int8
 python3 -m runtime.chat --prompt "用一句话解释什么是 MoE。" --n 40
+python3 -m runtime.chat --repl          # 多轮，KV 跨轮复用，不重新 prefill
 ```
 
 ```
