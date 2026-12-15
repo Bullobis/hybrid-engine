@@ -168,6 +168,36 @@ prefill 长度不影响正确性（同一份权重，取最后一个位置的 lo
 仿真层（`hybrid_engine/`）测的是前一种情形（RTX3090 + NVMe），所以它的最优解是流式 + 预取。
 两个结论不矛盾，前提不同。
 
+## 4.5 投机解码为什么没有搬到真模型上（负结果）
+
+tiny_moe 上投机解码是有效的（IO 受限时 +29%~39%）。搬到 Qwen 上的第一步是造一个 draft：
+最自然的选择是"取前 N 层 + 同一个 lm_head"（early exit，不需要训练）。
+
+`runtime/convert_qwen.py --n-layers N` 就是干这个的。四个 prompt 上，用裁剪模型与完整 24 层
+比较**同一个位置的 top-1**：
+
+| 保留层数 | top-1 与 24 层一致 | top-5 里包含 24 层的 top-1 |
+|---|---|---|
+| 4 | 0/4 | 0/4 |
+| 8 | 0/4 | — |
+| 12 | 0/4 | 1/4 |
+| 16 | 1/4 | 1/4 |
+| 18 | 0/4 | 1/4 |
+| 20 | 0/4 | 0/4 |
+| 22 | 3/4 | 3/4 |
+| 24 | 4/4 | 4/4 |
+
+裁剪到 8 层的模型输出是 `//================================================================`
+这种代码碎片——它的隐状态还没进入"可解码"的流形。直到 22 层才勉强跟上，而 22 层只省 8% 算力。
+
+样本只有 4 个 prompt，所以"16 层 1/4、20 层 0/4"这种非单调很可能是噪声，不该过度解读；
+但**前 18 层整体不可用**这个结论足够稳。这条负结果和 Qwen 自己做 MTP 的做法一致：
+**draft 需要专门训练，不能白拿**。在 2 核 CPU 上训一个 0.5B 的 draft 不在可行范围内。
+
+第二条更硬的限制是内存：target 全驻留 3.34 GB，draft（22 层）再要 0.55 GB，
+两个同时驻留直接 OOM（实测 exit 137）。投机解码要求 draft 和 target **同时**在内存里，
+4 GB 装不下。所以这条路径在这台机器上双重不可行——不是因为算法，是因为模型规模和内存。
+
 ## 5. 复现
 
 ```sh
@@ -179,6 +209,9 @@ snapshot_download('Qwen/Qwen2.5-0.5B-Instruct', local_dir='qwen')"
 # 2. 转成 HBEM（约 15 秒，720 MB：层 int8 块量化 + 嵌入 f16）
 python3 -m runtime.convert_qwen --src qwen --out models/qwen05b --block 32
 #    更准：--block 16（809 MB）   更省：--block 64（675 MB，边缘 token 会翻）
+
+# 2b. 只保留前 N 层（做 early-exit 实验）
+python3 -m runtime.convert_qwen --src qwen --out models/draft8 --n-layers 8
 
 # 3. 对话
 python3 -m runtime.chat --prompt "你好" --n 40
@@ -192,6 +225,7 @@ python3 -m runtime.bench_qwen --n 8
 
 ## 6. 与 transformers 的边界
 
+- 投机解码只有 tiny_moe 上那条（draft 是专门训练的）。Qwen 上没有——原因见 §4.5。
 - 采样已实现贪心、温度、top-k、top-p、repetition penalty（与 HF 的同名语义一致），
   没有 beam search、没有 min-p/典型采样等更花哨的截断。
 - 我们**没有**实现 batch>1、paged attention、chunked prefill。

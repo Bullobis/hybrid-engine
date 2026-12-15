@@ -36,7 +36,8 @@ LAYER_TENSORS = [
 ]
 
 
-def convert(src_dir: str, out_prefix: str, block: int = 64, verify: bool = True):
+def convert(src_dir: str, out_prefix: str, block: int = 64, verify: bool = True,
+            n_layers: int = 0):
     cfg_hf = json.load(open(os.path.join(src_dir, "config.json")))
     st = SafeTensors(os.path.join(src_dir, "model.safetensors"))
     t0 = time.time()
@@ -67,7 +68,8 @@ def convert(src_dir: str, out_prefix: str, block: int = 64, verify: bool = True)
     print(f"embed written ({time.time()-t0:.1f}s)", flush=True)
 
     n_layer = cfg_hf["num_hidden_layers"]
-    for i in range(n_layer):
+    keep = n_layer if not n_layers else min(n_layers, n_layer)
+    for i in range(keep):
         for key, suffix, kind in LAYER_TENSORS:
             a = st.get(f"model.layers.{i}.{suffix}")
             put(f"L{i}.{key}", a, kind)
@@ -79,7 +81,7 @@ def convert(src_dir: str, out_prefix: str, block: int = 64, verify: bool = True)
     cfg = {
         "arch": "qwen2",
         "hidden_size": cfg_hf["hidden_size"],
-        "n_layer": n_layer,
+        "n_layer": keep,
         "n_head": cfg_hf["num_attention_heads"],
         "n_kv_head": cfg_hf["num_key_value_heads"],
         "head_dim": cfg_hf["hidden_size"] // cfg_hf["num_attention_heads"],
@@ -101,7 +103,7 @@ def convert(src_dir: str, out_prefix: str, block: int = 64, verify: bool = True)
     if verify:
         from .format import read_index
         idx = read_index(out_prefix + ".hbe")
-        need = {"embed", "final_norm"} | {f"L{i}.{k}" for i in range(n_layer)
+        need = {"embed", "final_norm"} | {f"L{i}.{k}" for i in range(keep)
                                           for k, _, _ in LAYER_TENSORS}
         missing = need - set(idx.tensors)
         print("verify:", "OK" if not missing else f"MISSING {missing}")
@@ -113,8 +115,10 @@ def main():
     ap.add_argument("--src", default="/home/user/hbe_work/qwen")
     ap.add_argument("--out", default="models/qwen05b")
     ap.add_argument("--block", type=int, default=64)
+    ap.add_argument("--n-layers", type=int, default=0,
+                    help="0=all layers; N=keep only the first N (a self-speculative draft)")
     a = ap.parse_args()
-    convert(a.src, a.out, a.block)
+    convert(a.src, a.out, a.block, n_layers=a.n_layers)
 
 
 if __name__ == "__main__":
