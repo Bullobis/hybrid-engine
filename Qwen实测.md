@@ -223,6 +223,37 @@ python3 -m runtime.bench_qwen --n 8
 
 `models/qwen05b.hbe`（720 MB）不进 git，仓库里只有转换脚本——一条命令、15 秒就能重新生成。
 
+## 5.5 当一个真正的服务用
+
+`runtime/serve.py` 是纯标准库的 HTTP 层，说 OpenAI 的协议：
+
+```
+$ python3 -m runtime.serve --port 8080
+[serve] loaded in 3.4s, http://127.0.0.1:8080/v1  model=qwen2.5-0.5b-hbe
+
+$ curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \
+    -d '{"messages":[{"role":"user","content":"用一句话介绍你自己。"}],"max_tokens":24}'
+{"id": "chatcmpl-hbe-...", "object": "chat.completion",
+ "choices": [{"index": 0, "finish_reason": "stop",
+              "message": {"role": "assistant",
+                          "content": "我是一个AI助手，可以帮助您解决问题和提供信息。"}}],
+ "usage": {"prompt_tokens": 13, "completion_tokens": 26, "total_tokens": 39},
+ "_engine": {"tok_per_s": 1.208, "prefill_s": 5.12, "wall_s": 15.91}}
+```
+
+官方 `openai` SDK（这里 3.60）把 `base_url` 指过来就能用，流式也通：
+
+```python
+c = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+for ch in c.chat.completions.create(model="qwen2.5-0.5b-hbe", stream=True,
+        messages=[{"role": "user", "content": "1+1=？"}], max_tokens=6):
+    print(ch.choices[0].delta.content or "", end="")
+# 1+1=2
+```
+
+`_engine` 字段是我加的、非标准的：把 prefill 时间、tok/s、读盘统计一起返回。
+不支持的请求（`tools`、`n>1`）返回 400 并说明原因，而不是假装支持。
+
 ## 6. 与 transformers 的边界
 
 - 投机解码只有 tiny_moe 上那条（draft 是专门训练的）。Qwen 上没有——原因见 §4.5。

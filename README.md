@@ -118,6 +118,23 @@ python3 -m unittest discover -s tests -v      # 9 条运行时 + 33 条仿真
 推理传 `TieredStore`。所以「流式不改变算术」是结构保证，不是声称——`parity` 会打印
 流式与常驻 logits 的最大偏差（实测 0.0）。
 
+### 用任何 OpenAI 客户端接进来
+
+```sh
+python3 -m runtime.serve --port 8080        # 加载 3.4 秒，纯标准库 http.server
+```
+
+```python
+from openai import OpenAI
+c = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+print(c.chat.completions.create(model="qwen2.5-0.5b-hbe",
+      messages=[{"role": "user", "content": "用一句话介绍你自己。"}]).choices[0].message.content)
+# 我是一个AI助手，可以帮助您解决问题和提供信息。
+```
+
+`/v1/models`、`/v1/chat/completions`（含 `stream: true` 的 SSE）都实现了，官方 `openai` SDK 3.x
+直接可用。不支持的参数（`tools`、`n>1`）返回 400 而不是静默忽略——因为它真的做不到。
+
 设计取舍、容器格式、记账口径见 [运行时设计.md](运行时设计.md)，实测数字见
 [运行时报告.md](运行时报告.md)。
 
