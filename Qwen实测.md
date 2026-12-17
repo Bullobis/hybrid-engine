@@ -201,7 +201,7 @@ int8 反量化成 fp32 再写回内存，所以 float64 修复对它几乎没影
 | 权重常驻 f16 + 分块 `astype(f32)` 再 GEMV | 比 f32 慢 ~10× | astype 比 GEMV 还贵，否决 |
 | numpy `f16 @ f16` | 14 ms vs f32 0.49 ms | numpy 没有快半精度内核，否决 |
 | 批量验证投机（一次前向 T=2..16） | sgemm 在 `896×4864` 上 T=2..16 恒为 2.1–2.2 ms（T=1 gemv 0.4 ms） | 小批量 sgemm 在这颗 CPU 上没有吞吐优势，lookup 加速被吃掉（见 §4.5） |
-| torch int8（`torch._int_mm`） | (1,896)@(896,4864) 仅 **0.101 ms**，比 f32 快 4.6× | 速度前景大，但需 per-row W8A8 重排（相对误差 0.016→0.022 vs 现 0.0076），**未纳入**，留作后续可选后端 |
+| torch int8 W8A8 后端（`torch._int_mm`，已写成原型并实测） | 微基准里 (1,896)@(896,4864) int8 0.24 ms vs f32 0.36 ms；但整条 forward **152 ms/token（5.5 tok/s）**，比 numpy 的 68 ms 慢一倍多。拆开看：mlp 132 ms、qkv+rope 38 ms、attn 30 ms —— batch=1 时几十个小算子的调度开销盖过 int8 的带宽优势；logits 误差 mean 0.39（vs 默认块量化 0.063） | **否决，不进仓库**（原型已删）。numpy 路径已贴近这颗 CPU 的 BLAS 读带宽上限 |
 | 层裁剪 early-exit draft | top-1 一致 0–1/4 | 不可用，见 §4.5 |
 
 ## 4.5 投机解码为什么没有搬到真模型上（负结果）

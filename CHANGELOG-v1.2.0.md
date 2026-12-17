@@ -51,8 +51,9 @@ v1.1.0 让引擎「真的答得对」（~1 tok/s）。这一版是**全面检查
 
 ## 没做 / 不做
 
-- **torch int8 后端**：`torch._int_mm` 在 (1,896)@(896,4864) 上 0.101 ms（比 f32 快 4.6×），
-  但需要 per-row W8A8 重排量化（相对误差 0.016→0.022，现有块 32 为 0.0076），且引入 torch 依赖。
-  只留了实测数据，未写代码。
+- **torch int8（W8A8）后端**：写了原型（per-row int8 权重 391 MB + per-token int8 激活 +
+  `torch._int_mm`），实测**整条 forward 152 ms/token（5.5 tok/s）**，比 numpy 的 68 ms 慢一倍多——
+  拆开是 mlp 132 ms / qkv+rope 38 ms / attn 30 ms：batch=1 时几十个小算子的调度开销盖过 int8 的带宽优势，
+  而且 logits 误差 mean 0.39（默认块量化 0.063）。**否决、原型已删**；结论记在 `Qwen实测.md` §4.1。
 - 训练出的 draft（early-exit 层裁剪 top-1 一致 0–1/4，22 层才 3/4 且 OOM）。
 - batch>1、paged attention、chunked prefill、beam search。
