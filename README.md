@@ -6,6 +6,10 @@
 
 > 这是调度/驻留策略原型，**不是** GPU kernel 实现，也不是三个上游引擎的 fork。上游 Rust/C++ 引擎需要 CUDA/Metal/Vulkan 与真实 NVMe 设备；本仓库把决定成败的那一层——「预取命中率 vs 投机读放大」——抽出来做成可测量、可复现的东西。
 
+> **v1.2.0 是全面检查：12× 解码提速。** attention 里 `np.sqrt(int)` 返回 `float64` 标量，把整条前向
+> 提升成 float64；修掉后单 token 800 ms → 68 ms，对话 **14–16 tok/s**。同时 KVCache 预分配、
+> 可选的 prompt-lookup 投机、serve 真逐 token SSE / stop / finish_reason。见 [CHANGELOG-v1.2.0.md](CHANGELOG-v1.2.0.md)。
+
 > **v1.0.0 加了真引擎。** `runtime/` 会真的加载权重、`pread` 读盘、反量化、走 token 循环并输出 token；
 > `hybrid_engine/` 仍然只做策略仿真。**两者的 tok/s 不可互相引用**——前者 3 层 / 8 专家 / 2.6 M 参数，
 > 后者 62 层 / 256 专家 / 230 B。见 [对比与取舍.md](对比与取舍.md)。
@@ -95,14 +99,18 @@ python3 -m runtime.chat --repl          # 多轮，KV 跨轮复用，不重新 p
 ```
 
 ```
-混合专家模型（MoE）是一种将多个专家的知识和经验进行融合和优化的模型。
-prefill 4.9s | 22 tok in 22.1s = 0.99 tok/s
+混合专家模型（MoE）是一种将多个专家的知识和经验进行融合，以提高预测准确性的方法。
+prefill 1.8s | 25 tok in 1.6s = 15.30 tok/s
 ```
 
-2 核、4 GB、无 GPU。三个 prompt 与 transformers fp32 逐 logits 对照：**argmax 全对**、
-全词表最大偏差 0.45（int8 块量化造成，不是实现误差）；同一组 token id 下贪心生成
-**24 个 token 里前 22 个逐位相同**。细节、量化块的三档精度曲线、容量扫描见
-[Qwen实测.md](Qwen实测.md)。
+2 核、4 GB、无 GPU，纯 numpy：**14–16 tok/s**（v1.2.0 修掉 attention 里的 float64 泄漏后，
+单 token 从 ~800 ms 降到 ~68 ms，12×；细节见 [Qwen实测.md §4](Qwen实测.md)）。
+三个 prompt 与 transformers fp32 逐 logits 对照：**argmax 全对**、
+全词表最大偏差 0.49（int8 块量化造成，不是实现误差）；同一组 token id 下贪心生成
+**24 个 token 里前 22 个逐位相同**（另三个 prompt：18/18、25/25 逐位一致）。
+KV cache 预分配（不再每 token `concatenate`），context 超长有明确的 `ContextLengthError`；
+可选的 prompt-lookup 投机解码（`--lookup N`，与逐 token 贪心逐位一致）。
+细节、量化块的三档精度曲线、容量扫描见 [Qwen实测.md](Qwen实测.md)。
 
 小模型那条仍在，用来做投机解码与 MoE 专家分层的实验：
 
@@ -111,7 +119,7 @@ python3 -m runtime.cli inspect  --model models/tiny_moe.hbe
 python3 -m runtime.cli generate --prompt "static int " --n 200 --spec 4
 python3 -m runtime.cli bench    --runs 3 --spec 2 4 6
 python3 -m runtime.cli parity   --steps 24
-python3 -m unittest discover -s tests -v      # 9 条运行时 + 33 条仿真
+python3 -m unittest discover -s tests -v      # 16 条 Qwen/运行时 + 9 条 tiny_moe + 33 条仿真
 ```
 
 两种执行模式跑的是**同一份 `forward` 代码**，差别只有一个参数：训练传权重字典，
@@ -121,7 +129,7 @@ python3 -m unittest discover -s tests -v      # 9 条运行时 + 33 条仿真
 ### 用任何 OpenAI 客户端接进来
 
 ```sh
-python3 -m runtime.serve --port 8080        # 加载 3.4 秒，纯标准库 http.server
+python3 -m runtime.serve --port 8080        # 加载 1.8 秒，纯标准库 http.server
 ```
 
 ```python
@@ -132,8 +140,10 @@ print(c.chat.completions.create(model="qwen2.5-0.5b-hbe",
 # 我是一个AI助手，可以帮助您解决问题和提供信息。
 ```
 
-`/v1/models`、`/v1/chat/completions`（含 `stream: true` 的 SSE）都实现了，官方 `openai` SDK 3.x
-直接可用。不支持的参数（`tools`、`n>1`）返回 400 而不是静默忽略——因为它真的做不到。
+`/v1/models`、`/v1/chat/completions` 都实现了：`stream: true` 是**逐 token 的真 SSE**
+（约 65 ms 一个事件，不是生成完再切片），支持 `stop`、`finish_reason`、`usage`、
+`stream_options.include_usage`、`--max-pos`；官方 `openai` SDK 3.x 直接可用。
+不支持的参数（`tools`、`n>1`、`logprobs`）返回 400 而不是静默忽略——因为它真的做不到。
 
 设计取舍、容器格式、记账口径见 [运行时设计.md](运行时设计.md)，实测数字见
 [运行时报告.md](运行时报告.md)。
@@ -147,7 +157,7 @@ print(c.chat.completions.create(model="qwen2.5-0.5b-hbe",
 | [源码取证清单.md](源码取证清单.md) | 全仓关键词取证（Magnitude 引擎 932,114 行、MNN LLM 引擎 71,623 行） |
 | [第二轮进展.md](第二轮进展.md) | 真实 IO 实测、联合校准、对第一轮的修正清单（v0.1.0 口径） |
 | [验收.md](验收.md) | 一页命令清单：每条怎么跑、预期输出、数字存在哪个文件 |
-| [Qwen实测.md](Qwen实测.md) | 真模型：与 transformers 的 logits 对照、层流式容量扫描、0.6 tok/s 的来源 |
+| [Qwen实测.md](Qwen实测.md) | 真模型：与 transformers 的 logits 对照、层流式容量扫描、15 tok/s 的来源与踩过的坑 |
 | [运行时设计.md](运行时设计.md) | 真引擎的取舍、模型超参、HBEM 容器、三级驻留、投机回滚、记账口径 |
 | [运行时报告.md](运行时报告.md) | 真机实测：常驻/流式/投机的 tok/s、每 token 字节、容量扫描、量化误差 |
 | [对比与取舍.md](对比与取舍.md) | 仿真层与真引擎各自答什么问题，以及这一轮把哪些「坏」改掉了 |

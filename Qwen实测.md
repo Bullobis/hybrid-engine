@@ -9,12 +9,18 @@ rope_theta 1e6，真实词表 151936。权重是从 HuggingFace 下载的原始 
 
 ```
 $ python3 -m runtime.chat --prompt "用一句话解释什么是混合专家模型（MoE）。" --n 40
-[load 3.4s] prompt 30 tok, dev_layers=24  (max 24)
+[load 1.9s] dev_layers=24 (max 24), rp=1.1
+prompt 30 tok
 ------------------------------------------------------------
-混合专家模型（MoE）是一种将多个专家的知识和经验进行融合和优化的模型。
+混合专家模型（MoE）是一种将多个专家的知识和经验进行融合，以提高预测准确性的方法。
 ------------------------------------------------------------
-prefill 4.9s | 22 tok in 22.1s = 0.99 tok/s
+prefill 1.8s | 25 tok in 1.6s = 15.30 tok/s
 ```
+
+> **v1.2.0 提速 12–15×。** 上一版这里写的是 `prefill 4.9s | 0.99 tok/s`。原因是 attention 里
+> `np.sqrt(self.hd)` 返回的是 `np.float64` 标量（NEP 50），`float32 / float64 → float64`，
+> 于是整条前向——每一层 matmul、最后 151936 维的 lm_head——全部被提升成 float64。
+> 改成 `self.scale = self.hd ** -0.5` 后单 token 从 ~800 ms 降到 ~68 ms，细节见 §4。
 
 另外三条，同样的机器、同样的命令行：
 
@@ -128,13 +134,15 @@ prefill 长度不影响正确性（同一份权重，取最后一个位置的 lo
 
 | dev_layers | tok/s | 每 token 读盘 | 层命中 | 反量化耗时 | 峰值 RSS |
 |---|---|---|---|---|---|
-| 4 | 0.453 | 503.8 MB | **0 / 216** | 11.1 s | 2246 MB |
-| 8 | 0.466 | 503.8 MB | **0 / 216** | 9.3 s | 2474 MB |
-| 12 | 0.467 | 503.8 MB | **0 / 216** | 9.2 s | 2707 MB |
-| 18 | 0.383 | 503.8 MB | **0 / 216** | 12.3 s | 3055 MB |
-| 24 | **1.095** | 56.0 MB | 192 / 24 | 2.0 s | 3342 MB |
+| 4 | 0.993 | 503.8 MB | **0 / 216** | 8.5 s | 1203 MB |
+| 8 | 1.004 | 503.8 MB | **0 / 216** | 8.6 s | 1449 MB |
+| 12 | 1.022 | 503.8 MB | **0 / 216** | 8.6 s | 1669 MB |
+| 18 | 1.010 | 503.8 MB | **0 / 216** | 9.0 s | 2018 MB |
+| 24 | **15.56** | 56.0 MB | 192 / 24 | 1.5 s | 2309 MB |
 
-（8 个新 token 一轮；`qwen_tier_results.json` 是这次的原始输出。块 32 比块 64 的 scale 多一倍，
+（v1.2.0 修复 dtype 后重测，8 个新 token 一轮；`qwen_tier_results.json` 是这次的原始输出。
+流式档位（4–18 层）仍是 ~1 tok/s：它们的瓶颈不是 matmul，而是每 token 把 20 层 1.2–1.5 GB 的
+int8 反量化成 fp32 再写回内存，所以 float64 修复对它几乎没影响——这本身是一条结论。）块 32 比块 64 的 scale 多一倍，
 所以每 token 读盘从 453.6 MB 涨到 503.8 MB——流式路径上，精度是用 IO 换的。）
 
 **注意第三列：只要容量小于 24，命中率恒为 0。** 这不是 bug，是 dense 模型的结构决定的：
@@ -150,16 +158,34 @@ prefill 长度不影响正确性（同一份权重，取最后一个位置的 lo
 **结论：Magnitude 式「把权重分层放盘上、按需取」对 MoE 有效，对 dense 模型只有在容量够装
 全部层时才有效。** 装不下就是全冷读，而且是每 token 一遍。这不是实现问题，是访问模式问题。
 
-## 4. 为什么只有 0.6 tok/s
+## 4. 15 tok/s 是从哪来的，又卡在哪
 
-这台机器的内存带宽实测 **2.9 GB/s**（256 MB memcpy 双程 175 ms）。
+**先更正上一版的一个错误数字。** 上一版写"这台机器内存带宽实测 2.9 GB/s（256 MB memcpy
+175 ms）"，那是 `np` 的单线程 `copy` 速度（实测 3–4 GB/s），不是 BLAS GEMV 能拿到的带宽。
 
-- 全驻留（dev=24）：每 token 要读 24×61 MB 层权重 + 544 MB lm_head ≈ **2.0 GB**，
-  2.0 / 2.9 = 0.69 s 是**理论下限**；实测 0.91 s/token（1.095 tok/s），GEMV 效率约 76%。
-- 流式（dev=4）：每 token 额外从盘读 504 MB（int8），再把 20~24 层反量化成 1.2–1.5 GB fp32
-  写进 RAM，两者抢同一条总线，所以实测比全驻留**慢 2.4 倍**（0.453 vs 1.095）。
+- 整机带宽：OpenBLAS（`scipy-openblas` 0.3.34，SkylakeX 内核，2 线程）做单行 GEMV
+  `896×4864` 用 0.445 ms → **~39 GB/s**；整条解码链 2.0 GB 权重 / 68 ms → 有效读带宽 **~28–29 GB/s**。
+  对一台双通道机器，这是合理水平。
+- 所以上一版"2.0 GB / 2.9 GB/s = 0.69 s 理论下限"的推算方式作废，新的实测是：
 
-这就是"三级调度在什么条件下成立"的答案，在真模型上：
+| 项目 | 数值 |
+|---|---|
+| 单 token 解码（24 层全驻留） | **~65–68 ms** |
+| 其中 lm_head `h @ head`（1×896 @ 896×151936，544 MB fp32） | ~16–17 ms |
+| 其中 24 层 transformer（每层 4 个 896×896 + 3 个 896×4864） | ~50 ms |
+| 对话端到端 | **14–16 tok/s** |
+| 冷启动（load 1.9 s + 首次 prefill 1.7–2.5 s，含 24 层从盘反量化一次） | ~4 s |
+
+**v1.2.0 修掉的 float64 泄漏**是这一轮最大的单项收益：`scores = qh @ kh.T / np.sqrt(self.hd)`，
+`np.sqrt(64)` 是 `np.float64`，NumPy 2 的 NEP 50 下 `float32 / float64 → float64`，随后
+`np.where`、softmax、`o`、残差 `h = x + o` 全部变成 float64，再往后的每一层 matmul 和
+`logits(hf)` 都在 float64 上跑（`hf @ head` 从 16 ms 变 0.45 s）。修法是一行：
+`self.scale = self.hd ** -0.5`（Python float），并在 `forward` 首尾 `assert h.dtype == DT`。
+800 ms → 68 ms，**12×**。
+
+**流式（dev=4）为什么还只有 1 tok/s**：每 token 额外从盘读 504 MB（int8），再把 20 层
+1.2–1.5 GB 写成 fp32，反量化（8.5 s / 8 token ≈ 1 s/token）完全盖过了计算。这和上一版结论
+一致，只是数字从 0.45 → 0.99 tok/s。
 
 > 当 DEVICE 是真正更快的介质（VRAM、HBM）时，多占内存、少读盘才划算；
 > 当 DEVICE 只是 RAM、SSD 和 RAM 抢同一条总线时，**反量化 + 读盘的代价高于省下的内存**。
@@ -167,6 +193,16 @@ prefill 长度不影响正确性（同一份权重，取最后一个位置的 lo
 
 仿真层（`hybrid_engine/`）测的是前一种情形（RTX3090 + NVMe），所以它的最优解是流式 + 预取。
 两个结论不矛盾，前提不同。
+
+### 4.1 这一轮试过、并明确否决的方向
+
+| 尝试 | 结果 | 结论 |
+|---|---|---|
+| 权重常驻 f16 + 分块 `astype(f32)` 再 GEMV | 比 f32 慢 ~10× | astype 比 GEMV 还贵，否决 |
+| numpy `f16 @ f16` | 14 ms vs f32 0.49 ms | numpy 没有快半精度内核，否决 |
+| 批量验证投机（一次前向 T=2..16） | sgemm 在 `896×4864` 上 T=2..16 恒为 2.1–2.2 ms（T=1 gemv 0.4 ms） | 小批量 sgemm 在这颗 CPU 上没有吞吐优势，lookup 加速被吃掉（见 §4.5） |
+| torch int8（`torch._int_mm`） | (1,896)@(896,4864) 仅 **0.101 ms**，比 f32 快 4.6× | 速度前景大，但需 per-row W8A8 重排（相对误差 0.016→0.022 vs 现 0.0076），**未纳入**，留作后续可选后端 |
+| 层裁剪 early-exit draft | top-1 一致 0–1/4 | 不可用，见 §4.5 |
 
 ## 4.5 投机解码为什么没有搬到真模型上（负结果）
 
@@ -197,6 +233,21 @@ tiny_moe 上投机解码是有效的（IO 受限时 +29%~39%）。搬到 Qwen �
 第二条更硬的限制是内存：target 全驻留 3.34 GB，draft（22 层）再要 0.55 GB，
 两个同时驻留直接 OOM（实测 exit 137）。投机解码要求 draft 和 target **同时**在内存里，
 4 GB 装不下。所以这条路径在这台机器上双重不可行——不是因为算法，是因为模型规模和内存。
+
+### 4.6 prompt-lookup 投机解码：不加 draft 模型的那种
+
+专门训练的 draft 不可行，但还有一条不需要训练的路——**prompt-lookup**：如果当前上下文末尾
+的 n-gram 在前面出现过，就把它后面跟的 token 当作草稿（至多 8 个），用一次多位置前向
+（`T = 1 + len(draft)`）批量验证，接受最长一致前缀，再用 `KVCache.truncate()` 回滚多余位置。
+
+`runtime/qwen.py` 已实现 `lookup_draft()` 与 `generate(..., lookup=N)`（仅贪心路径），
+CLI 用 `--lookup N` 打开（默认关）。性质：
+
+- **与逐 token 贪心逐位一致**（测试里断言，两个 prompt 实测 `equal=True`），不是近似；
+- 命中时加速：重复文本 prompt 上 14.3 → 16.95 tok/s（drafted 32 / accepted 20，4 轮）；
+- 但在 `1+1=` 这种没有重复上下文的 prompt 上 draft 落空（drafted 6 / accepted 1，反被拖慢到
+  5 tok/s，vs 直接解码 26.6 tok/s）——所以**默认关闭**，适合长文总结、代码补全这类重复度高的场景；
+- 加速幅度只有 ~1.1–1.2×，上限受 §4.1 里那条"sgemm 小批量无吞吐"限制，不是算法错。
 
 ## 5. 复现
 
@@ -229,7 +280,7 @@ python3 -m runtime.bench_qwen --n 8
 
 ```
 $ python3 -m runtime.serve --port 8080
-[serve] loaded in 3.4s, http://127.0.0.1:8080/v1  model=qwen2.5-0.5b-hbe
+[serve] loaded in 1.8s, http://127.0.0.1:8080/v1  model=qwen2.5-0.5b-hbe
 
 $ curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \
     -d '{"messages":[{"role":"user","content":"用一句话介绍你自己。"}],"max_tokens":24}'
@@ -237,9 +288,14 @@ $ curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json'
  "choices": [{"index": 0, "finish_reason": "stop",
               "message": {"role": "assistant",
                           "content": "我是一个AI助手，可以帮助您解决问题和提供信息。"}}],
- "usage": {"prompt_tokens": 13, "completion_tokens": 26, "total_tokens": 39},
- "_engine": {"tok_per_s": 1.208, "prefill_s": 5.12, "wall_s": 15.91}}
+ "usage": {"prompt_tokens": 13, "completion_tokens": 13, "total_tokens": 26},
+ "_engine": {"tok_per_s": 16.66, "prefill_s": 2.79, "wall_s": 3.59}}
 ```
+
+v1.2.0 起 `stream: true` 是**真的逐 token SSE**（每个 token 一个 `data:` 事件，约每 65 ms 一个），
+不再是"先生成完再切片"；支持 `stop`（字符串或列表，流式会在命中处截断并立刻停解码）、
+`finish_reason`（`stop` / `length`）、`stream_options.include_usage`、`--max-pos`；
+上下文超长返回 400 并给出 `context length N exceeds max_pos M`。
 
 官方 `openai` SDK（这里 3.60）把 `base_url` 指过来就能用，流式也通：
 
@@ -256,13 +312,18 @@ for ch in c.chat.completions.create(model="qwen2.5-0.5b-hbe", stream=True,
 
 ## 6. 与 transformers 的边界
 
-- 投机解码只有 tiny_moe 上那条（draft 是专门训练的）。Qwen 上没有——原因见 §4.5。
+- Qwen 上的投机解码只有无需训练的 prompt-lookup（§4.6），没有训练出的 draft（原因见 §4.5）。
 - 采样已实现贪心、温度、top-k、top-p、repetition penalty（与 HF 的同名语义一致），
   没有 beam search、没有 min-p/典型采样等更花哨的截断。
 - 我们**没有**实现 batch>1、paged attention、chunked prefill。
-- 长上下文会退化：KV 是 `np.concatenate` 增长，S 越长每次解码复制越多。
-- 位置上限默认 2048（`rope_tables` 的 max_pos），Qwen 原生支持 32768；这里受内存与速度限制。
-  注意 `Qwen2(max_pos=...)` 是**预分配** KV 的，调大要按 24×2×max_pos×64×4 B 算内存。
+- KV cache 自 v1.2.0 起是预分配的 `KVCache`（按 2 倍增长到 `max_pos`，`truncate(n)` 支持投机回滚），
+  不再是每 token `np.concatenate`；实测 S=28 解码 73 ms/步，S=1000（cap 1024）77.8 ms/步，基本不随长度涨。
+- 位置上限默认 2048（`max_pos`），Qwen 原生支持 32768；这里受内存与速度限制。
+  `Qwen2(max_pos=...)` 按 24×2×max_pos×64×4 B 预分配 KV，调大要算内存。
+- Qwen 上有 prompt-lookup 投机解码（`--lookup N`，默认关，贪心路径与逐 token 完全一致，见 §4.6），
+  但没有训练出来的 draft 模型（early-exit 和内存两条路都走不通，见 §4.5）。
+- 没做 torch int8 后端：`torch._int_mm` 在这台机器上很快（见 §4.1），但要换一套 per-row int8 权重
+  布局并接受 2–3× 的量化误差，v1.2.0 没有纳入。
 - 0.5B 的常识本身就有限：分层那题它列了三条理由，但一条也没说到"显存/内存容量"这个点上。
   同 prompt、同参数下 transformers 输出一样——所以这是模型能力问题，不是引擎问题。
 
