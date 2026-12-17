@@ -7,24 +7,29 @@
 Only stdlib (`http.server`) and the engine.  Implemented endpoints:
 
     GET  /v1/models
-    POST /v1/chat/completions     (supports "stream": true via SSE)
+    GET  /health
+    POST /v1/chat/completions     supports "stream": true (SSE, one token per event),
+                                  "stop" (string or list), "temperature", "top_p",
+                                  "top_k" (extension), "repetition_penalty",
+                                  "max_tokens" / "max_completion_tokens"
 
-What is deliberately *not* implemented: concurrency beyond one request at a time
-(the engine holds one KV cache and 3.3 GB of weights), n>1, tools, logprobs.
-Anything the engine does not do is rejected with a 400 and a message saying so,
-rather than silently ignored.
+What is deliberately *not* implemented: concurrent requests (one lock: the engine
+holds one KV cache and 2.3 GB of weights), n>1, tools, logprobs, logit_bias.
+Anything the engine does not do is rejected with a 400 saying so, rather than
+silently ignored.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 from tokenizers import Tokenizer
 
-from .qwen import Qwen2
+from .qwen import ContextLengthError, Qwen2
 
 SYS = "You are a helpful assistant."
 IM_START, IM_END = 151644, 151645
@@ -46,13 +51,22 @@ def chatml(messages) -> str:
     return "".join(out)
 
 
-def complete(messages, max_tokens, temperature, top_p, top_k, rp):
-    ids = STATE["tok"].encode(chatml(messages)).ids
-    out, st = STATE["model"].generate(
-        ids, max_new=max_tokens, temperature=temperature,
-        rng=np.random.default_rng(0), repetition_penalty=rp,
-        top_k=top_k, top_p=top_p, eos=IM_END)
-    return out[len(ids):], st, len(ids)
+class SseWriter:
+    """Minimal writer for `text/event-stream` over HTTP/1.1 chunked encoding."""
+
+    def __init__(self, wfile):
+        self.wfile = wfile
+
+    def event(self, obj):
+        data = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode()
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+        self.wfile.flush()
+
+    def done(self):
+        data = b"data: [DONE]\n\n"
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -73,16 +87,17 @@ class Handler(BaseHTTPRequestHandler):
         self._json(code, {"error": {"message": msg, "type": "invalid_request_error"}})
 
     def do_GET(self):
-        if self.path.rstrip("/") == "/v1/models":
+        path = self.path.split("?")[0].rstrip("/")
+        if path == "/v1/models":
             self._json(200, {"object": "list", "data": [
                 {"id": STATE["name"], "object": "model", "owned_by": "local"}]})
-        elif self.path.rstrip("/") in ("/health", "/"):
+        elif path in ("/health", ""):
             self._json(200, {"status": "ok", "model": STATE["name"]})
         else:
             self._err(404, f"no such path: {self.path}")
 
     def do_POST(self):
-        if self.path.rstrip("/") != "/v1/chat/completions":
+        if self.path.split("?")[0].rstrip("/") != "/v1/chat/completions":
             return self._err(404, f"no such path: {self.path}")
         try:
             n = int(self.headers.get("content-length", "0"))
@@ -92,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
         messages = req.get("messages")
         if not isinstance(messages, list) or not messages:
             return self._err(400, "messages must be a non-empty list")
-        for bad in ("tools", "tool_choice", "functions"):
+        for bad in ("tools", "tool_choice", "functions", "logprobs", "logit_bias"):
             if req.get(bad):
                 return self._err(400, f"{bad} is not supported by this engine")
         if req.get("n", 1) != 1:
@@ -104,60 +119,100 @@ class Handler(BaseHTTPRequestHandler):
         top_k = int(req.get("top_k", 0))
         # Qwen ships repetition_penalty=1.1 in generation_config; keep that default
         rp = float(req.get("repetition_penalty", 1.1))
+        stop = req.get("stop") or []
+        if isinstance(stop, str):
+            stop = [stop]
+        stop = [x for x in stop if x]
         stream = bool(req.get("stream"))
+        include_usage = bool((req.get("stream_options") or {}).get("include_usage"))
+
+        tok = STATE["tok"]
+        ids = tok.encode(chatml(messages)).ids
+
+        t0 = time.perf_counter()
+        cid = f"chatcmpl-hbe-{int(t0 * 1000)}"
+        created = int(t0)
+        base = {"id": cid, "object": "chat.completion.chunk", "created": created,
+                "model": STATE["name"]}
+        sse = None
+
+        if stream:
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream; charset=utf-8")
+            self.send_header("cache-control", "no-cache")
+            self.send_header("transfer-encoding", "chunked")
+            self.end_headers()
+            sse = SseWriter(self.wfile)
+            sse.event({**base, "choices": [{"index": 0, "delta": {"role": "assistant"},
+                                            "finish_reason": None}]})
+
+        buf = list(ids)
+        state = {"emitted": tok.decode(buf, skip_special_tokens=True),
+                 "text": "", "stop_hit": False}
+
+        def on_token(nxt):
+            buf.append(nxt)
+            text = tok.decode(buf, skip_special_tokens=True)
+            if text.endswith("\ufffd"):          # half a CJK character: wait
+                return False
+            new = text[len(state["emitted"]):] if text.startswith(state["emitted"]) else text
+            state["emitted"] = text
+            window = state["text"] + new
+            cut = min((window.find(s) for s in stop if s in window), default=-1)
+            if cut >= 0:
+                piece = window[len(state["text"]):cut]
+                state["text"] = window[:cut]
+                state["stop_hit"] = True
+                if stream and piece:
+                    sse.event({**base, "choices": [{"index": 0,
+                                                    "delta": {"content": piece},
+                                                    "finish_reason": None}]})
+                return True
+            state["text"] = window
+            if stream and new:
+                sse.event({**base, "choices": [{"index": 0,
+                                                "delta": {"content": new},
+                                                "finish_reason": None}]})
+            return False
 
         STATE["lock"].acquire()
         try:
-            t0 = time.perf_counter()
-            new_ids, st, n_prompt = complete(messages, max_tokens, temperature,
-                                             top_p, top_k, rp)
-            text = STATE["tok"].decode(new_ids, skip_special_tokens=True)
+            _, st = STATE["model"].generate(
+                ids, max_new=max_tokens, temperature=temperature,
+                rng=np.random.default_rng(0), repetition_penalty=rp,
+                top_k=top_k, top_p=top_p, eos=IM_END, on_token=on_token)
             elapsed = time.perf_counter() - t0
+        except ContextLengthError as e:
+            if stream:
+                sse.event({**base, "choices": [{"index": 0, "delta": {},
+                                                "finish_reason": "length"}]})
+                sse.done()
+                return
+            return self._err(400, str(e))
         finally:
             STATE["lock"].release()
 
-        cid = f"chatcmpl-hbe-{int(t0*1000)}"
-        usage = {"prompt_tokens": n_prompt, "completion_tokens": len(new_ids),
-                 "total_tokens": n_prompt + len(new_ids)}
-        if not stream:
-            return self._json(200, {
-                "id": cid, "object": "chat.completion", "created": int(t0),
-                "model": STATE["name"],
-                "choices": [{"index": 0, "finish_reason": "stop",
-                             "message": {"role": "assistant", "content": text}}],
-                "usage": usage,
-                "_engine": {"tok_per_s": round(st["tok_per_s"], 3),
-                            "prefill_s": round(st["prefill_s"], 2),
-                            "wall_s": round(elapsed, 2)},
-            })
+        finish = "stop" if (st["finish_reason"] == "stop" or state["stop_hit"]) else "length"
+        usage = {"prompt_tokens": len(ids), "completion_tokens": st["new_tokens"],
+                 "total_tokens": len(ids) + st["new_tokens"]}
+        engine = {"tok_per_s": round(st["tok_per_s"], 2),
+                  "prefill_s": round(st["prefill_s"], 2), "wall_s": round(elapsed, 2)}
 
-        # SSE: emit the whole answer in small pieces (the engine finishes first;
-        # token-by-token streaming would need a generator inside generate()).
-        self.send_response(200)
-        self.send_header("content-type", "text/event-stream; charset=utf-8")
-        self.send_header("cache-control", "no-cache")
-        self.send_header("transfer-encoding", "chunked")
-        self.end_headers()
+        if stream:
+            sse.event({**base, "choices": [{"index": 0, "delta": {},
+                                            "finish_reason": finish}],
+                       "usage": usage, "_engine": engine})
+            if include_usage:
+                sse.event({**base, "choices": [], "usage": usage})
+            sse.done()
+            return
 
-        def ev(obj):
-            data = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode()
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-            self.wfile.flush()
-
-        base = {"id": cid, "object": "chat.completion.chunk", "created": int(t0),
-                "model": STATE["name"]}
-        ev({**base, "choices": [{"index": 0, "delta": {"role": "assistant"},
-                                 "finish_reason": None}]})
-        step = 8
-        for i in range(0, len(text), step):
-            ev({**base, "choices": [{"index": 0, "delta": {"content": text[i:i + step]},
-                                     "finish_reason": None}]})
-        ev({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-            "usage": usage})
-        done = b"data: [DONE]\n\n"
-        self.wfile.write(b"%x\r\n%s\r\n" % (len(done), done))
-        self.wfile.write(b"0\r\n\r\n")
-        self.wfile.flush()
+        self._json(200, {
+            "id": cid, "object": "chat.completion", "created": created,
+            "model": STATE["name"],
+            "choices": [{"index": 0, "finish_reason": finish,
+                         "message": {"role": "assistant", "content": state["text"]}}],
+            "usage": usage, "_engine": engine})
 
 
 def main():
@@ -165,15 +220,15 @@ def main():
     ap.add_argument("--model", default="models/qwen05b.hbe")
     ap.add_argument("--tok", default="models/qwen05b.tokenizer.json")
     ap.add_argument("--dev-layers", type=int, default=24)
+    ap.add_argument("--max-pos", type=int, default=2048)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     a = ap.parse_args()
 
-    import threading
     STATE["lock"] = threading.Lock()
     STATE["tok"] = Tokenizer.from_file(a.tok)
     t0 = time.perf_counter()
-    STATE["model"] = Qwen2(a.model, dev_layers=a.dev_layers)
+    STATE["model"] = Qwen2(a.model, dev_layers=a.dev_layers, max_pos=a.max_pos)
     print(f"[serve] loaded in {time.perf_counter()-t0:.1f}s, "
           f"http://{a.host}:{a.port}/v1  model={STATE['name']}", flush=True)
     ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()

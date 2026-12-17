@@ -93,3 +93,85 @@ class TestSampling(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestKVCache(unittest.TestCase):
+    def test_grow_keeps_content_and_truncate_rolls_back(self):
+        from runtime.qwen import KVCache
+        kv = KVCache(n_layer=2, n_kv_head=2, head_dim=4, max_pos=256, init=4)
+        self.assertEqual(kv.capacity, 64)          # minimum allocation
+        self.assertEqual(kv.k.shape, (2, 64, 2, 4))
+        kv.k[:, 0] = 1.0
+        kv.n = 1
+        kv.reserve(100)                            # forces doubling
+        self.assertGreaterEqual(kv.capacity, 100)
+        kv.k[:, 3] = 5.0
+        self.assertTrue(np.all(kv.k[:, 0] == 1.0))   # old content kept
+        kv.truncate(1)
+        self.assertEqual(kv.n, 1)
+
+    def test_context_limit_raises(self):
+        from runtime.qwen import ContextLengthError, KVCache
+        kv = KVCache(1, 1, 2, max_pos=8, init=2)
+        with self.assertRaises(ContextLengthError):
+            kv.reserve(9)
+
+
+class TestLookupDraft(unittest.TestCase):
+    def test_finds_longest_suffix_repeat(self):
+        from runtime.qwen import lookup_draft
+        self.assertEqual(lookup_draft([1, 2, 3, 4, 1, 2, 3], max_draft=3, max_ngram=3),
+                         [4, 1, 2])
+        self.assertEqual(lookup_draft([1, 2, 1, 2, 1], max_draft=2, max_ngram=2), [2, 1])
+        self.assertEqual(lookup_draft([1, 2, 3], max_draft=4), [])
+
+
+MODEL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                     "models", "qwen05b.hbe")
+
+
+@unittest.skipUnless(os.path.exists(MODEL), "needs models/qwen05b.hbe (720 MB)")
+class TestRealModel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = Qwen2(MODEL, dev_layers=24, max_pos=64)
+        cls.ids = [151644, 8948, 198, 151644, 872, 198, 3838, 374, 279, 1207,
+                   16948, 151645, 198, 151644, 77091, 198]
+
+    def test_activations_stay_float32(self):
+        # a np.float64 scalar anywhere in the loop silently promotes the whole
+        # forward to float64 (0.45 s vs 0.016 s for the lm_head alone)
+        lg, kv = self.m.forward(self.ids, last_only=True)
+        self.assertEqual(lg.dtype, np.float32)
+        self.assertIs(type(self.m.scale), float)
+
+    def test_incremental_matches_batch(self):
+        a, _ = self.m.forward(self.ids)
+        logits, kv = self.m.forward(self.ids[:8])
+        rows = [logits]
+        for t in self.ids[8:]:
+            logits, kv = self.m.forward([t], kv)
+            rows.append(logits)
+        b = np.concatenate(rows, 0)
+        self.assertLess(float(np.abs(a - b).max()), 1e-3)
+
+    def test_truncate_then_refill_matches(self):
+        full, _ = self.m.forward(self.ids, last_only=True)
+        _, kv = self.m.forward(self.ids[:8], last_only=True)
+        lg, kv = self.m.forward(self.ids[8:], kv, last_only=True)
+        kv.truncate(8)
+        lg2, kv = self.m.forward(self.ids[8:], kv, last_only=True)
+        self.assertTrue(np.array_equal(lg, lg2))
+        self.assertEqual(kv.n, len(self.ids))
+        self.assertLess(float(np.abs(lg[0] - full[0]).max()), 1e-3)
+
+    def test_lookup_verification_equals_plain_greedy(self):
+        a, _ = self.m.generate(self.ids, max_new=6, temperature=0, repetition_penalty=1.1)
+        b, st = self.m.generate(self.ids, max_new=6, temperature=0, repetition_penalty=1.1,
+                                lookup=4)
+        self.assertEqual(a, b)
+        self.assertEqual(st["kv"].n, len(a) - 1)   # last token not yet fed into kv
+
+    def test_context_limit(self):
+        from runtime.qwen import ContextLengthError
+        with self.assertRaises(ContextLengthError):
+            self.m.forward([1] * 100)

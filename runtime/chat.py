@@ -15,7 +15,7 @@ import time
 import numpy as np
 from tokenizers import Tokenizer
 
-from .qwen import Qwen2
+from .qwen import ContextLengthError, Qwen2
 
 SYS = "You are a helpful assistant."
 IM_START, IM_END = 151644, 151645
@@ -63,17 +63,32 @@ def run_repl(m, tok, a):
         piece = (chatml(a.system, q) if kv is None
                  else f"<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n")
         ids = tok.encode(piece).ids
+        if kv is not None and kv.n + len(ids) + a.n > kv.max_pos:
+            print(f"\n  [上下文将超过 {kv.max_pos} token：已开始的对话已重置]")
+            kv, history, turn = None, [], 0
+            piece = chatml(a.system, q)
+            ids = tok.encode(piece).ids
         sys.stdout.write("AI> ")
-        _, st = m.generate(ids, max_new=a.n, temperature=a.temp,
-                           rng=np.random.default_rng(a.seed + turn),
-                           repetition_penalty=a.rp, top_k=a.top_k, top_p=a.top_p,
-                           eos=IM_END, on_token=make_printer(tok, ids),
-                           kv=kv, seen_ids=history)
+        try:
+            _, st = m.generate(ids, max_new=a.n, temperature=a.temp,
+                               rng=np.random.default_rng(a.seed + turn),
+                               repetition_penalty=a.rp, top_k=a.top_k,
+                               top_p=a.top_p, eos=IM_END,
+                               on_token=make_printer(tok, ids),
+                               kv=kv, seen_ids=history, lookup=a.lookup)
+        except ContextLengthError as e:
+            print(f"\n  [{e}]")
+            kv, history, turn = None, [], 0
+            continue
         kv = st["kv"]
         history.extend(ids + st["new_ids"])
         turn += 1
-        sys.stdout.write(f"\n   [{st['new_tokens']} tok, "
-                         f"{st['tok_per_s']:.2f} tok/s, ctx {len(kv[0]['k'])}]\n")
+        extra = ""
+        if a.lookup:
+            extra = (f", lookup {st['spec_accepted']}/{st['spec_drafted']} accepted"
+                     if st["spec_drafted"] else "")
+        sys.stdout.write(f"\n   [{st['new_tokens']} tok, {st['tok_per_s']:.2f} tok/s, "
+                         f"ctx {kv.n}{extra}]\n")
         sys.stdout.flush()
 
 
@@ -91,13 +106,17 @@ def main():
     ap.add_argument("--top-p", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--dev-layers", type=int, default=24)
+    ap.add_argument("--max-pos", type=int, default=2048,
+                    help="position limit (KV preallocates up to this; 50 MB per 2048)")
+    ap.add_argument("--lookup", type=int, default=0,
+                    help="prompt-lookup speculative decoding: draft up to N tokens (greedy only)")
     ap.add_argument("--repl", action="store_true",
                     help="interactive multi-turn; KV cache is reused across turns")
     a = ap.parse_args()
 
     tok = Tokenizer.from_file(a.tok)
     t0 = time.perf_counter()
-    m = Qwen2(a.model, dev_layers=a.dev_layers)
+    m = Qwen2(a.model, dev_layers=a.dev_layers, max_pos=a.max_pos)
     load_s = time.perf_counter() - t0
     print(f"[load {load_s:.1f}s] dev_layers={a.dev_layers} "
           f"(max {m.cfg['n_layer']}), rp={a.rp}", flush=True)
@@ -110,13 +129,20 @@ def main():
     print(f"prompt {len(ids)} tok", flush=True)
     print("-" * 60, flush=True)
 
-    _, st = m.generate(ids, max_new=a.n, temperature=a.temp,
-                       rng=np.random.default_rng(a.seed),
-                       repetition_penalty=a.rp, top_k=a.top_k, top_p=a.top_p,
-                       eos=IM_END, on_token=make_printer(tok, ids))
+    try:
+        _, st = m.generate(ids, max_new=a.n, temperature=a.temp,
+                           rng=np.random.default_rng(a.seed),
+                           repetition_penalty=a.rp, top_k=a.top_k, top_p=a.top_p,
+                           eos=IM_END, on_token=make_printer(tok, ids), lookup=a.lookup)
+    except ContextLengthError as e:
+        print(f"\n错误: {e}")
+        return
     print("\n" + "-" * 60)
     print(f"prefill {st['prefill_s']:.1f}s | {st['new_tokens']} tok in "
           f"{st['wall_s'] - st['prefill_s']:.1f}s = {st['tok_per_s']:.2f} tok/s")
+    if a.lookup:
+        print(f"lookup: drafted {st['spec_drafted']}, accepted {st['spec_accepted']} "
+              f"in {st['spec_rounds']} rounds")
     print("store:", st["store"])
 
 

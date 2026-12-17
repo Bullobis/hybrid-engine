@@ -54,6 +54,55 @@ def apply_rope(x, cos, sin, pos0):
     return np.concatenate([x1 * c - x2 * s, x2 * c + x1 * s], axis=-1)
 
 
+class ContextLengthError(RuntimeError):
+    """Raised when a sequence would exceed the model's position limit."""
+
+
+class KVCache:
+    """Preallocated KV cache shared by all layers.
+
+    `n` is the number of positions filled.  Storage grows by doubling (capped at
+    max_pos) instead of `np.concatenate` on every token, which used to copy the
+    whole history per layer per token.  `truncate(n)` rolls back to a prefix --
+    that is what speculative decoding needs in order to reject drafted tokens.
+    """
+
+    __slots__ = ("k", "v", "n", "capacity", "max_pos", "n_layer", "KV", "hd")
+
+    def __init__(self, n_layer, n_kv_head, head_dim, max_pos, init=0):
+        self.n_layer, self.KV, self.hd = n_layer, n_kv_head, head_dim
+        self.max_pos = max_pos
+        cap = max(64, init)
+        cap = min(max_pos, 1 << (cap - 1).bit_length())
+        self.capacity = cap
+        self.k = np.zeros((n_layer, cap, n_kv_head, head_dim), DT)
+        self.v = np.zeros_like(self.k)
+        self.n = 0
+
+    def reserve(self, need: int):
+        if need > self.max_pos:
+            raise ContextLengthError(
+                f"context length {need} exceeds max_pos {self.max_pos}; "
+                f"start a new conversation or raise max_pos")
+        if need <= self.capacity:
+            return
+        cap = self.capacity
+        while cap < need:
+            cap *= 2
+        cap = min(cap, self.max_pos)
+        k = np.zeros((self.n_layer, cap, self.KV, self.hd), DT)
+        v = np.zeros_like(k)
+        k[:, :self.n] = self.k[:, :self.n]
+        v[:, :self.n] = self.v[:, :self.n]
+        self.k, self.v, self.capacity = k, v, cap
+
+    def truncate(self, n: int):
+        self.n = n
+
+    def clear(self):
+        self.n = 0
+
+
 class LayerRecord:
     __slots__ = ("layer", "offset", "end", "tensors")
 
@@ -145,6 +194,10 @@ class Qwen2:
         self.KV = self.cfg["n_kv_head"]
         self.hd = self.cfg["head_dim"]
         self.rep = self.H // self.KV
+        # NB: must be a python float.  `np.sqrt(hd)` is a np.float64 scalar and
+        # NEP-50 promotion would silently turn scores (and everything downstream
+        # of them) into float64 -- 0.45 s vs 0.016 s for the lm_head alone.
+        self.scale = self.hd ** -0.5
         self.vocab = self.cfg["vocab"]
         self.eps = self.cfg["rms_eps"]
         self.cos, self.sin = rope_tables(max_pos, self.hd, self.cfg["rope_theta"])
@@ -221,13 +274,24 @@ class Qwen2:
 
     # -- forward ----------------------------------------------------------
     def forward(self, ids, kv=None, pos0=None, last_only=False):
-        """ids: list[int].  Returns (logits (T,V), kv list)."""
+        """ids: list[int].  Returns (logits (T,V), kv).
+
+        `kv` is a KVCache (allocated when None).  Position `pos0` defaults to
+        kv.n; a new prompt must come with pos0 == 0.
+        """
         tokens = np.asarray(ids, dtype=np.int64)
         T = len(tokens)
-        if pos0 is None:
-            pos0 = 0 if kv is None else kv[0]["k"].shape[0]
-        h = self._deq_rows(tokens)                          # (T, d)
-        new_kv = []
+        if kv is None:
+            if pos0 not in (None, 0):
+                raise ValueError("pos0>0 requires an explicit kv cache")
+            pos0 = 0
+            kv = KVCache(self.cfg["n_layer"], self.KV, self.hd, self.max_pos, init=T)
+        elif pos0 is None:
+            pos0 = kv.n
+        kv.reserve(pos0 + T)
+        S = pos0 + T
+        h = self._deq_rows(tokens)                          # (T, d) float32
+        assert h.dtype == DT
         for l in range(self.cfg["n_layer"]):
             w = self.store.layer(l)
             x = rmsnorm(h, w["ln1"], self.eps)
@@ -239,32 +303,30 @@ class Qwen2:
             v = v.reshape(T, self.KV, self.hd)
             q = apply_rope(q, self.cos, self.sin, pos0)
             k = apply_rope(k, self.cos, self.sin, pos0)
-            if kv is not None and kv[l]["k"].shape[0]:
-                k = np.concatenate([kv[l]["k"], k], axis=0)
-                v = np.concatenate([kv[l]["v"], v], axis=0)
-            S = k.shape[0]
-            ke = np.repeat(k, self.rep, axis=1)             # (S, H, hd)
-            ve = np.repeat(v, self.rep, axis=1)
-            qh = q.transpose(1, 0, 2)                       # (H, T, hd)
-            kh = ke.transpose(1, 0, 2)                      # (H, S, hd)
-            vh = ve.transpose(1, 0, 2)
-            scores = (qh @ kh.transpose(0, 2, 1)) / np.sqrt(self.hd)
+            kv.k[l, pos0:S] = k
+            kv.v[l, pos0:S] = v
+            # broadcast GQA instead of np.repeat: (KV, rep, T, hd) @ (KV, 1, hd, S)
+            qh = q.reshape(T, self.KV, self.rep, self.hd).transpose(1, 2, 0, 3)
+            kh = kv.k[l, :S].transpose(1, 0, 2)[:, None]      # (KV, 1, S, hd)
+            vh = kv.v[l, :S].transpose(1, 0, 2)[:, None]
+            scores = (qh @ kh.transpose(0, 1, 3, 2)) * self.scale   # (KV, rep, T, S)
             neg = np.finfo(DT).min / 2
             mask = np.arange(S)[None, :] <= (pos0 + np.arange(T))[:, None]
-            scores = np.where(mask[None], scores, neg)
+            scores = np.where(mask[None, None], scores, neg)
             scores = scores - scores.max(axis=-1, keepdims=True)
             e = np.exp(scores)
             att = e / e.sum(axis=-1, keepdims=True)
-            o = (att @ vh).transpose(1, 0, 2).reshape(T, self.H * self.hd)
+            o = (att @ vh).transpose(2, 0, 1, 3).reshape(T, self.H * self.hd)
             h = h + o @ w["o_w"]
             x = rmsnorm(h, w["ln2"], self.eps)
             g = silu(x @ w["gate_w"]) * (x @ w["up_w"])
             h = h + g @ w["down_w"]
-            new_kv.append({"k": k, "v": v})
+        kv.n = S
+        assert h.dtype == DT, f"activation upgraded to {h.dtype} -- a float64 leak"
         hf = rmsnorm(h, self.final_norm, self.eps)
         if last_only:
             hf = hf[-1:]
-        return self.logits(hf), new_kv
+        return self.logits(hf), kv
 
     # -- generation -------------------------------------------------------
     @staticmethod
@@ -298,38 +360,112 @@ class Qwen2:
 
     def generate(self, ids, max_new=64, temperature=0.0, rng=None, eos=151645,
                  on_token=None, repetition_penalty=1.0, top_k=0, top_p=0.0,
-                 kv=None, seen_ids=None):
+                 kv=None, seen_ids=None, lookup=0):
         """`kv` continues an existing conversation (the new tokens are appended to
-        it at `pos0 = len(kv[0]['k'])`); `seen_ids` widens the repetition window
-        to the whole history.  The returned stats carry the updated `kv`."""
+        it at `pos0 = kv.n`); `seen_ids` widens the repetition window to the whole
+        history.  The returned stats carry the updated `kv`.
+
+        `lookup>0` enables prompt-lookup speculative decoding (greedy only): the
+        last few tokens are searched in the history and the tokens that followed
+        that occurrence are drafted and verified in a single forward pass.
+        """
         rng = rng or np.random.default_rng(0)
         t0 = time.perf_counter()
         logits, kv = self.forward(ids, kv, last_only=True)
         out = list(ids)
         seen = set(ids) if seen_ids is None else set(seen_ids) | set(ids)
         prefill_s = time.perf_counter() - t0
-        for _ in range(max_new):
-            lg = logits[-1]
-            lg = self._penalise(lg, seen, repetition_penalty)
+        stats = {"spec_rounds": 0, "spec_drafted": 0, "spec_accepted": 0}
+
+        def choose(lg, seen_now):
+            lg = self._penalise(lg, seen_now, repetition_penalty)
             if temperature <= 1e-6:
-                nxt = int(np.argmax(lg))
-            else:
-                lg = self._top_k_top_p(lg, top_k, top_p)
-                z = lg.astype(np.float64) / temperature
-                z -= z.max()
-                p = np.exp(z)
-                p /= p.sum()
-                nxt = int(rng.choice(p.shape[0], p=p))
-            out.append(nxt)
-            seen.add(nxt)
-            if on_token:
-                on_token(nxt)
-            if nxt == eos:
-                break
-            logits, kv = self.forward([nxt], kv)
+                return int(np.argmax(lg))
+            lg = self._top_k_top_p(lg, top_k, top_p)
+            z = lg.astype(np.float64) / temperature
+            z -= z.max()
+            p = np.exp(z)
+            p /= p.sum()
+            return int(rng.choice(p.shape[0], p=p))
+
+        def emit(tokens):
+            """append + report; returns True when decoding must stop.
+            `on_token(t)` may also return True to stop (e.g. a stop string)."""
+            for t in tokens:
+                out.append(t)
+                seen.add(t)
+                if on_token and on_token(t):
+                    return True
+                if t == eos:
+                    return True
+            return False
+
+        nxt = choose(logits[-1], seen)
+        if not lookup:
+            for _ in range(max_new):
+                if emit([nxt]):
+                    break
+                if len(out) - len(ids) >= max_new:
+                    break
+                logits, kv = self.forward([nxt], kv, last_only=True)
+                nxt = choose(logits[-1], seen)
+        else:
+            while len(out) - len(ids) < max_new:
+                draft = lookup_draft(out + [nxt], lookup)
+                if not draft:
+                    if emit([nxt]):
+                        break
+                    if len(out) - len(ids) >= max_new:
+                        break
+                    logits, kv = self.forward([nxt], kv, last_only=True)
+                    nxt = choose(logits[-1], seen)
+                    continue
+                rows, kv = self.forward([nxt] + draft, kv)
+                stats["spec_rounds"] += 1
+                stats["spec_drafted"] += len(draft)
+                cur = set(seen)
+                cur.add(nxt)
+                a = 0
+                while a < len(draft):
+                    if choose(rows[a], cur) != draft[a]:
+                        break
+                    cur.add(draft[a])
+                    a += 1
+                stats["spec_accepted"] += a
+                nxt_after = choose(rows[a], cur)
+                todo = [nxt] + draft[:a]
+                budget = max_new - (len(out) - len(ids))
+                todo = todo[:budget]
+                stopped = emit(todo)
+                kv.truncate(len(out))
+                if stopped or len(out) - len(ids) >= max_new:
+                    break
+                nxt = nxt_after
         dt = time.perf_counter() - t0
-        return out, {"prefill_s": prefill_s, "wall_s": dt,
-                     "new_tokens": len(out) - len(ids),
-                     "tok_per_s": (len(out) - len(ids)) / max(dt - prefill_s, 1e-9),
-                     "store": self.store.report(), "kv": kv,
-                     "new_ids": out[len(ids):]}
+        n_gen = len(out) - len(ids)
+        stats.update({
+            "finish_reason": "stop" if out[-1] == eos or n_gen < max_new else "length",
+            "prefill_s": prefill_s, "wall_s": dt,
+            "new_tokens": len(out) - len(ids),
+            "tok_per_s": (len(out) - len(ids)) / max(dt - prefill_s, 1e-9),
+            "store": self.store.report(), "kv": kv,
+            "new_ids": out[len(ids):]})
+        return out, stats
+
+
+def lookup_draft(seq, max_draft=8, max_ngram=4):
+    """Prompt-lookup drafting: no draft model, no extra weights.
+
+    Find the longest suffix of `seq` (up to `max_ngram` tokens) that occurred
+    earlier in `seq`, and propose up to `max_draft` tokens that followed it.
+    The target model verifies the proposal in one forward pass.
+    """
+    L = len(seq)
+    for n in range(min(max_ngram, L - 1), 0, -1):
+        pat = seq[L - n:]
+        for i in range(L - n - 1, -1, -1):
+            if seq[i:i + n] == pat:
+                draft = seq[i + n:i + n + max_draft]
+                if draft:
+                    return draft
+    return []
