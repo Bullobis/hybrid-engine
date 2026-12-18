@@ -6,6 +6,15 @@
 
 > 这是调度/驻留策略原型，**不是** GPU kernel 实现，也不是三个上游引擎的 fork。上游 Rust/C++ 引擎需要 CUDA/Metal/Vulkan 与真实 NVMe 设备；本仓库把决定成败的那一层——「预取命中率 vs 投机读放大」——抽出来做成可测量、可复现的东西。
 
+> **v1.4.0 加了 Qwen3.5-0.8B 原生多模态（`runtime/q35/`）。** HF `modeling_qwen3_5.py` 逐段对照
+> 从零实现：24 层文本（18 层 Gated DeltaNet + 6 层 GQA，partial RoPE + M-RoPE）+ 12 层视觉塔 +
+> 2×2 merger + Conv3d patch embed + smart_resize 预处理；HBQ3 容器（f16 1.71 GB / int8 **1.18 GB**）。
+> 2 vCPU 实测：文本 prefill T=4 热态 **158 ms**，decode **84 ms/token ≈ 11.9 tok/s**，
+> 256×256 一张图视觉塔 **2.4 s**、图像 prefill T=82 **4.6 s**；CLI 真输出
+> 「图里有两个图形：一个红色的圆和一个蓝色的正方形。」。逐层对齐 torch fp32：DeltaNet 2.4e-7、
+> attention 1.4e-7、视觉塔 1.2e-3。测试 31 → **47 条**。见 [QWEN35.md](QWEN35.md) 与
+> [CHANGELOG-v1.4.0.md](CHANGELOG-v1.4.0.md)。
+
 > **v1.3.0 加了原生 C 内核（AVX-512, ctypes, gcc 按需编译）。** 直接读 391 MB int8 码本 +
 > 272 MB f16 嵌入表当 lm_head，不再常驻 1.46 GB fp32 层和 544 MB fp32 头：单 token 68 ms → **45 ms**，
 > 对话 **~22 tok/s**，prefill 0.27 s，加载 0.4 s，RSS 2.3 GB → **760 MB**；与 numpy 路径 logits 最大差
