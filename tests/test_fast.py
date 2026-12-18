@@ -82,6 +82,22 @@ class TestKernels(unittest.TestCase):
                             1e-4 * max(1.0, float(np.abs(ref).max())), T)
 
 
+class TestFallback(unittest.TestCase):
+    def test_load_returns_none_when_source_missing(self):
+        # without the C source the loader must fail softly (caller keeps numpy)
+        old = (fastgemv._tried, fastgemv._lib, fastgemv._SRC, fastgemv._LIB)
+        try:
+            fastgemv._tried = False
+            fastgemv._lib = None
+            fastgemv._SRC = "/nonexistent/hbe_fast.c"
+            fastgemv._LIB = "/nonexistent/_hbe_fast.so"
+            self.assertIsNone(fastgemv.load())
+            with self.assertRaises(RuntimeError):
+                fastgemv.FastQwen2(MODEL if os.path.exists(MODEL) else "/x.hbe")
+        finally:
+            fastgemv._tried, fastgemv._lib, fastgemv._SRC, fastgemv._LIB = old
+
+
 @unittest.skipUnless(lib is not None and os.path.exists(MODEL) and os.path.exists(TOK),
                      "needs models/qwen05b.hbe and the C backend")
 class TestFastModel(unittest.TestCase):

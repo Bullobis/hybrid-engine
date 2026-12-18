@@ -125,7 +125,7 @@ python3 -m runtime.cli inspect  --model models/tiny_moe.hbe
 python3 -m runtime.cli generate --prompt "static int " --n 200 --spec 4
 python3 -m runtime.cli bench    --runs 3 --spec 2 4 6
 python3 -m runtime.cli parity   --steps 24
-python3 -m unittest discover -s tests -v      # 30 条（9 tiny_moe + 16 Qwen + 5 C 内核） + 33 条仿真
+python3 -m unittest discover -s tests -v      # 31 条（9 tiny_moe + 16 Qwen + 6 C 内核） + 33 条仿真
 ```
 
 两种执行模式跑的是**同一份 `forward` 代码**，差别只有一个参数：训练传权重字典，

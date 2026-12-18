@@ -20,8 +20,8 @@ v1.2.0 修掉 float64 泄漏后，numpy 路径已经贴在这台机器的 DRAM �
 - **数值等价**：反量化公式与 numpy 路径完全一致（`q*s+z`，fp32 激活），只差求和顺序——
   四个 prompt 与 HF 的 logits 对照表不变（argmax 3/3，max 0.45/0.45/0.49），与 numpy 路径的
   logits 最大差 **4.8e-5**，贪心输出逐 token 相同。
-- **测试 25 → 30 条**（`tests/test_fast.py`：两种 block 的 T=1/批量小矩阵 vs numpy 参考、
-  head f16 vs numpy、真实模型 greedy 与 numpy 完全一致 + ContextLengthError）。
+- **测试 25 → 31 条**（`tests/test_fast.py`：T=1/批量小矩阵 vs numpy 参考、head f16 vs numpy、
+  真实模型 greedy 与 numpy 完全一致 + ContextLengthError、无源码时 load() 软失败回退 numpy）。
 
 ## 实测（2 核 / 4 GB / 无 GPU；同一台机器）
 
