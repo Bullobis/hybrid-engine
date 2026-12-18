@@ -11,7 +11,7 @@ CLIP 一类视觉编码器：图像经视觉塔变成 `spatial_merge_size²` 个
 
 | 对照 | max abs diff |
 |---|---|
-| 单层 DeltaNet（24 层中的 18 层） | 2.4e-7 |
+| 单层 DeltaNet（24 层中的 18 层） | 2.4e-7（标量版）；AVX-512 融合改写后与标量版 ≤1e-5 |
 | 单层 full attention（含 causal mask） | 1.4e-7 |
 | 12 层视觉塔 + merger | 1.2e-3（cos 1.000000） |
 | 整模 24 层逐层 hidden（vs bf16 参考） | stage0 完全一致；1–23 层 0.003–0.04 |
@@ -73,7 +73,7 @@ CLI 会渲染仓库里的 `models/qwen35.chat_template.jinja`（jinja2），把�
 |---|---|
 | 加载（mmap，未触碰页） | 0.12 s |
 | 文本 prefill T=4（冷 / 热） | 4.8 s（首次触碰 1.18 GB 文件页）/ **158 ms** |
-| decode（50 步，贪心） | **median 84 ms/token ≈ 11.9 tok/s**（min 79.7 / max 99.8） |
+| decode（50 步，贪心） | **median 76 ms/token ≈ 13.2 tok/s**（min 74.7 / max 76.1） |
 | 视觉塔（1 张 256×256 → 256 patch） | **2.4 s** |
 | 图像 prefill T=82（含视觉塔） | **4.6 s**（text 4.5 s + logits 34 ms） |
 | 峰值 RSS | ~1.2 GB（= 容器页几乎全部被触碰） |
@@ -107,6 +107,10 @@ f16 档自身对 bf16 参考的 logits 差是 0.127（bf16 舍入噪声），int
 - **`nthreads` 阈值按 `N*K` 判**：视觉塔 GEMM 的 `N=768, T=256` 时 `N*K<1M` 被误判为小矩阵走
   单线程；改成按 `N*K*T` 判。改完后 decode 从 1958 ms 回到 ~73–84 ms（之前那次退化是
   `q35_gelu_inplace` 编译失败→整个 .so 没加载→静默退回 numpy 路径，不是融合 in_proj 的锅）。
+- **`q35_delta_scan` 原本是标量 C**（每层 ~0.8 ms、T=1）：照 MNN
+  `avx512/LinearAttentionFunctions.cpp` 的形状改成 AVX-512——衰减状态行与 `S^T k` / `S^T q`
+  同一遍扫完，输出用代数式 `out = (S'^T q) + (q·k)·delta` 省掉第三遍 matvec；单层 0.8 → ~0.35 ms
+  （含 0.42 ms 的 in_proj 读取），decode 84 → **76 ms/token**，数值与标量路径 1e-5 内一致。
 - **gcc 11 没有 `_mm512_exp_ps`**：GELU 里的 exp 自己写了 Cephes 多项式（`q35_exp512`），
   与 numpy `tanh` 版 GELU 最大差 4.8e-7，gelu 一次从 84 ms（numpy tanh 78 万元素）降到 <1 ms。
 

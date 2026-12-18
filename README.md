@@ -9,7 +9,7 @@
 > **v1.4.0 加了 Qwen3.5-0.8B 原生多模态（`runtime/q35/`）。** HF `modeling_qwen3_5.py` 逐段对照
 > 从零实现：24 层文本（18 层 Gated DeltaNet + 6 层 GQA，partial RoPE + M-RoPE）+ 12 层视觉塔 +
 > 2×2 merger + Conv3d patch embed + smart_resize 预处理；HBQ3 容器（f16 1.71 GB / int8 **1.18 GB**）。
-> 2 vCPU 实测：文本 prefill T=4 热态 **158 ms**，decode **84 ms/token ≈ 11.9 tok/s**，
+> 2 vCPU 实测：文本 prefill T=4 热态 **158 ms**，decode **76 ms/token ≈ 13.2 tok/s**，
 > 256×256 一张图视觉塔 **2.4 s**、图像 prefill T=82 **4.6 s**；CLI 真输出
 > 「图里有两个图形：一个红色的圆和一个蓝色的正方形。」。逐层对齐 torch fp32：DeltaNet 2.4e-7、
 > attention 1.4e-7、视觉塔 1.2e-3。测试 31 → **47 条**。见 [QWEN35.md](QWEN35.md) 与

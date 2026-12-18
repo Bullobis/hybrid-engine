@@ -26,7 +26,7 @@ Qwen3.5-0.8B——HF 官方发布里它就带视觉塔，原生 Text+Image——
 ## 数值对齐
 
 逐层与 HuggingFace `transformers 5.23.0` 的 `modeling_qwen3_5.py` 对照（不是近似）：
-单层 DeltaNet max 2.4e-7、单层 attention（带 causal mask）1.4e-7、视觉塔 fp32 max 1.2e-3
+单层 DeltaNet max 2.4e-7（标量版；AVX-512 融合版与标量版 ≤1e-5）、单层 attention（带 causal mask）1.4e-7、视觉塔 fp32 max 1.2e-3
 （cos 1.000000）、整模逐层 hidden stage0 完全一致、1–23 层 0.003–0.04。
 q8 档 vs bf16 参考 logits max diff：`1+1=` 0.241（top-5 完全一致）、`中国的首都是` 0.230、
 图像 prompt 0.618（argmax 96198 一致，前 4 一致）。
@@ -36,13 +36,23 @@ q8 档 vs bf16 参考 logits max diff：`1+1=` 0.241（top-5 完全一致）、`
 | 指标 | 数值 |
 |---|---|
 | 文本 prefill T=4（冷 / 热） | 4.8 s / **158 ms** |
-| decode（50 步贪心） | **median 84 ms/token ≈ 11.9 tok/s** |
+| decode（50 步贪心） | **median 76 ms/token ≈ 13.2 tok/s** |
 | 视觉塔（256 patch，12 层） | **2.4 s** |
 | 图像 prefill T=82（含视觉塔） | **4.6 s** |
 | 峰值 RSS | ~1.2 GB |
 
 CLI：`--image test.png --prompt "图里有什么？"` →
 `图里有两个图形：一个红色的圆和一个蓝色的正方形。`
+
+## 借 MNN 的一处实打实的提速：AVX-512 Gated Delta Rule
+
+`q35_delta_scan` 第一版是标量 C（每层 ~0.8 ms）。照 MNN
+`source/backend/cpu/x86_x64/avx512/LinearAttentionFunctions.cpp` 的写法改成 AVX-512：
+衰减状态行、`S^T k`、`S^T q` 在同一遍扫 `S` 里做完，输出用代数式
+`out = (S'^T q) + (q·k)·delta` 省掉第三遍 matvec（MNN 用 `_AVX512_MNNDualMatVec` +
+`_AVX512_MNNFusedGatedDelta` 做的同一件事）。T=1 单层 0.044 ms、82 token 2.3 ms（原来 4.06 ms），
+decode 84 → **76 ms/token**，与标量参考 1e-5 内一致（测试 `test_delta_scan` 同时覆盖
+V=4 标量回退与 V=32 SIMD 两条路径）。
 
 ## 修了 / 定位了
 

@@ -240,8 +240,12 @@ class TestKernels(unittest.TestCase):
         np.testing.assert_allclose(out, h @ E.astype(np.float32).T, rtol=2e-5, atol=2e-4)
 
     def test_delta_scan(self):
-        rng = np.random.default_rng(5)
-        T, H, K, V = 5, 2, 8, 4
+        for V in (4, 32):                 # V%16: scalar fallback and AVX-512 path
+            self._delta_case(V)
+
+    def _delta_case(self, V):
+        rng = np.random.default_rng(5 + V)
+        T, H, K = 5, 2, 8
         q = rng.standard_normal((T, H, K)).astype(np.float32)
         k = rng.standard_normal((T, H, K)).astype(np.float32)
         v = rng.standard_normal((T, H, V)).astype(np.float32)

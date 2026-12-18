@@ -191,35 +191,85 @@ void q35_delta_scan(const float *q_, const float *k_, const float *v_,
                     const float *g_, const float *beta_,
                     float *S, float *out_, int T, int H, int K, int V) {
     if (V > Q35_MAXV) return;
+    /* AVX-512, following MNN's AVX512 LinearAttentionFunctions shape: decay the
+     * state row and take both S^T k and S^T q in the same pass over S, then get
+     * the output from the algebra  out = (S'^T q) + (q.k) * delta  instead of a
+     * third matvec after the rank-1 update. 2 passes over S per token instead of 3.
+     * Falls back to the scalar loop for V not a multiple of 16. */
 #pragma omp parallel for schedule(static)
     for (int h = 0; h < H; ++h) {
         float *Sh = S + (size_t)h * K * V;
-        float kv[Q35_MAXV], delta[Q35_MAXV];
+        float kv[Q35_MAXV] __attribute__((aligned(64)));
+        float oq[Q35_MAXV] __attribute__((aligned(64)));
+        float delta[Q35_MAXV] __attribute__((aligned(64)));
+        if (V & 15) {
+            for (int t = 0; t < T; ++t) {
+                const float gt = expf(g_[t * H + h]);
+                const float *kt = k_ + ((size_t)t * H + h) * K;
+                const float *qt = q_ + ((size_t)t * H + h) * K;
+                const float *vt = v_ + ((size_t)t * H + h) * V;
+                const float bt = beta_[t * H + h];
+                for (int i = 0; i < K * V; ++i) Sh[i] *= gt;
+                for (int j = 0; j < V; ++j) kv[j] = 0.0f;
+                for (int i = 0; i < K; ++i) {
+                    const float kk = kt[i];
+                    const float *row = Sh + (size_t)i * V;
+                    for (int j = 0; j < V; ++j) kv[j] += kk * row[j];
+                }
+                for (int j = 0; j < V; ++j) delta[j] = (vt[j] - kv[j]) * bt;
+                for (int i = 0; i < K; ++i) {
+                    const float kk = kt[i];
+                    float *row = Sh + (size_t)i * V;
+                    for (int j = 0; j < V; ++j) row[j] += kk * delta[j];
+                }
+                float *ot = out_ + ((size_t)t * H + h) * V;
+                for (int j = 0; j < V; ++j) ot[j] = 0.0f;
+                for (int i = 0; i < K; ++i) {
+                    const float qq = qt[i];
+                    const float *row = Sh + (size_t)i * V;
+                    for (int j = 0; j < V; ++j) ot[j] += qq * row[j];
+                }
+            }
+            continue;
+        }
+        const int nv = V >> 4;
         for (int t = 0; t < T; ++t) {
-            const float gt = expf(g_[t * H + h]);
+            const __m512 gv = _mm512_set1_ps(expf(g_[t * H + h]));
             const float *kt = k_ + ((size_t)t * H + h) * K;
             const float *qt = q_ + ((size_t)t * H + h) * K;
             const float *vt = v_ + ((size_t)t * H + h) * V;
             const float bt = beta_[t * H + h];
-            for (int i = 0; i < K * V; ++i) Sh[i] *= gt;
-            for (int j = 0; j < V; ++j) kv[j] = 0.0f;
+            float qk = 0.0f;
+            for (int j = 0; j < V; ++j) { kv[j] = 0.0f; oq[j] = 0.0f; }
             for (int i = 0; i < K; ++i) {
-                const float kk = kt[i];
-                const float *row = Sh + (size_t)i * V;
-                for (int j = 0; j < V; ++j) kv[j] += kk * row[j];
-            }
-            for (int j = 0; j < V; ++j) delta[j] = (vt[j] - kv[j]) * bt;
-            for (int i = 0; i < K; ++i) {
-                const float kk = kt[i];
+                const __m512 kk = _mm512_set1_ps(kt[i]);
+                const __m512 qq = _mm512_set1_ps(qt[i]);
+                qk += kt[i] * qt[i];
                 float *row = Sh + (size_t)i * V;
-                for (int j = 0; j < V; ++j) row[j] += kk * delta[j];
+                for (int b = 0; b < nv; ++b) {
+                    __m512 sv = _mm512_mul_ps(gv, _mm512_loadu_ps(row + b * 16));
+                    _mm512_storeu_ps(row + b * 16, sv);
+                    _mm512_storeu_ps(kv + b * 16,
+                        _mm512_fmadd_ps(kk, sv, _mm512_load_ps(kv + b * 16)));
+                    _mm512_storeu_ps(oq + b * 16,
+                        _mm512_fmadd_ps(qq, sv, _mm512_load_ps(oq + b * 16)));
+                }
             }
-            float *ot = out_ + ((size_t)t * H + h) * V;
-            for (int j = 0; j < V; ++j) ot[j] = 0.0f;
+            for (int b = 0; b < nv; ++b) {
+                __m512 d = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt + b * 16),
+                                                       _mm512_load_ps(kv + b * 16)),
+                                         _mm512_set1_ps(bt));
+                _mm512_store_ps(delta + b * 16, d);
+                _mm512_storeu_ps(out_ + ((size_t)t * H + h) * V + b * 16,
+                    _mm512_fmadd_ps(_mm512_set1_ps(qk), d, _mm512_load_ps(oq + b * 16)));
+            }
             for (int i = 0; i < K; ++i) {
-                const float qq = qt[i];
-                const float *row = Sh + (size_t)i * V;
-                for (int j = 0; j < V; ++j) ot[j] += qq * row[j];
+                const __m512 kk = _mm512_set1_ps(kt[i]);
+                float *row = Sh + (size_t)i * V;
+                for (int b = 0; b < nv; ++b)
+                    _mm512_storeu_ps(row + b * 16,
+                        _mm512_fmadd_ps(kk, _mm512_load_ps(delta + b * 16),
+                                        _mm512_loadu_ps(row + b * 16)));
             }
         }
     }
