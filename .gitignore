@@ -13,3 +13,6 @@ models/*.hbe.tmp
 runtime/_hbe_fast.so
 models/qwen35-q4.hbe
 models/qwen35-q8e.hbe
+
+models/whisper-tiny.hbe
+models/whisper.tokenizer.json
