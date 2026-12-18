@@ -16,3 +16,5 @@ models/qwen35-q8e.hbe
 
 models/whisper-tiny.hbe
 models/whisper.tokenizer.json
+
+models/voices/
