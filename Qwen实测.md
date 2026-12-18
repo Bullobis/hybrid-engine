@@ -17,6 +17,10 @@ prompt 30 tok
 prefill 1.8s | 25 tok in 1.6s = 15.30 tok/s
 ```
 
+> **v1.3.0 起默认走 C 内核**（`--backend auto`，有 gcc 时自动编译 AVX-512 内核，见 §5.6）：
+> 同一条命令现在是 `prefill 0.27s | 25 tok in 1.1s = 22.3 tok/s`，加载 0.4 s、RSS 760 MB。
+> 下面 §3–§5.5 的数字是 numpy 路径（`--backend numpy`）的。
+
 > **v1.2.0 提速 12–15×。** 上一版这里写的是 `prefill 4.9s | 0.99 tok/s`。原因是 attention 里
 > `np.sqrt(self.hd)` 返回的是 `np.float64` 标量（NEP 50），`float32 / float64 → float64`，
 > 于是整条前向——每一层 matmul、最后 151936 维的 lm_head——全部被提升成 float64。
@@ -310,6 +314,39 @@ for ch in c.chat.completions.create(model="qwen2.5-0.5b-hbe", stream=True,
 `_engine` 字段是我加的、非标准的：把 prefill 时间、tok/s、读盘统计一起返回。
 不支持的请求（`tools`、`n>1`）返回 400 并说明原因，而不是假装支持。
 
+## 5.6 原生 C 内核（v1.3.0）：把每 token 的读量从 2.0 GB 压到 761 MB
+
+numpy 路径已经贴着这台机器的 DRAM 带宽上限（2.0 GB ÷ 68 ms ≈ 29 GB/s），再优化 BLAS 没用。
+要继续快只有少读字节：`runtime/csrc/hbe_fast.c`（AVX-512 intrinsics + OpenMP，ctypes 加载，
+首次使用 `gcc -O3 -march=native -fopenmp -shared -fPIC` 自动编译，没 gcc 就自动退回 numpy）：
+
+- `hbe_qgemm`：直接读容器里的 int8 码本 + 每 (行, 输出块) 的 `s,z`，在寄存器里 `w = q*s + z`
+  再做 fp32 FMA（2 行展开；单并行区 + barrier 归约；`in*out ≥ 2M` 才用 2 线程）。
+  24 层不再常驻 1.46 GB fp32，而是 391 MB 码本 + 98 MB scale/zero。
+- `hbe_head_f16`：tied lm_head 直接读 272 MB f16 嵌入表（v1.1.0 的 f16 无损事实在这一版终于兑现成
+  省内存 + 省带宽），不再物化 544 MB 的 fp32 头。
+
+| 指标（2 核 / 4 GB） | numpy（v1.2.0） | **C 内核（v1.3.0）** |
+|---|---|---|
+| 单 token 解码 | ~68 ms | **~45 ms**（40 步采样 median 45.5） |
+| 对话吞吐 | 14–16 tok/s | **~22 tok/s** |
+| 30-token prefill | 1.7–2.5 s | **0.27 s** |
+| 加载（热页缓存） | ~1.8 s | **0.4 s** |
+| 常驻 RSS | ~2.3 GB | **~760 MB** |
+| 每 token 权重读量 | 2.0 GB | **761 MB** |
+
+数值：同一份权重、同一个反量化公式、fp32 激活，只差求和顺序——与 numpy 路径 logits 最大差
+**4.8e-5**（mean 6.4e-6），与 HF refs 的对照表完全不变（argmax 3/3，max 0.45/0.45/0.49），
+四个对话 prompt 的贪心输出与 numpy/HF 逐位相同（`tests/test_fast.py` 断言）。
+
+带宽剖面（为什么是 1.5× 而不是 3×）：24 层 490 MB 约 29 ms（~17 GB/s）、f16 头 272 MB 12.1 ms
+（22 GB/s）、attention/RoPE/RMSNorm numpy 约 2.5 ms；2 线程 copy 实测 ~24 GB/s、单线程流读 ~10 GB/s——
+已经贴着带宽上限。再往下要动量化位宽（VNNI W8A8 需要把容器布局改成沿 K 分块再重排量化，
+会改精度），这一版不做。
+
+用法：`python3 -m runtime.chat --backend auto|numpy|fast --threads 2`；`runtime.serve` 同样有
+`--backend/--threads` 并在启动时打印 `backend=fast(avx512 c)`。
+
 ## 6. 与 transformers 的边界
 
 - Qwen 上的投机解码只有无需训练的 prompt-lookup（§4.6），没有训练出的 draft（原因见 §4.5）。
@@ -322,8 +359,8 @@ for ch in c.chat.completions.create(model="qwen2.5-0.5b-hbe", stream=True,
   `Qwen2(max_pos=...)` 按 24×2×max_pos×64×4 B 预分配 KV，调大要算内存。
 - Qwen 上有 prompt-lookup 投机解码（`--lookup N`，默认关，贪心路径与逐 token 完全一致，见 §4.6），
   但没有训练出来的 draft 模型（early-exit 和内存两条路都走不通，见 §4.5）。
-- 没做 torch int8 后端：`torch._int_mm` 在这台机器上很快（见 §4.1），但要换一套 per-row int8 权重
-  布局并接受 2–3× 的量化误差，v1.2.0 没有纳入。
+- 没做 torch int8 后端（§4.1 的负结果）；v1.3.0 换成了自己写的 AVX-512 C 内核（§5.6），
+  不改量化格式、精度与 numpy 路径等价。Windows / 无 gcc 环境自动退回 numpy。
 - 0.5B 的常识本身就有限：分层那题它列了三条理由，但一条也没说到"显存/内存容量"这个点上。
   同 prompt、同参数下 transformers 输出一样——所以这是模型能力问题，不是引擎问题。
 

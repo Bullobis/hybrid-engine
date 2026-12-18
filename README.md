@@ -6,6 +6,11 @@
 
 > 这是调度/驻留策略原型，**不是** GPU kernel 实现，也不是三个上游引擎的 fork。上游 Rust/C++ 引擎需要 CUDA/Metal/Vulkan 与真实 NVMe 设备；本仓库把决定成败的那一层——「预取命中率 vs 投机读放大」——抽出来做成可测量、可复现的东西。
 
+> **v1.3.0 加了原生 C 内核（AVX-512, ctypes, gcc 按需编译）。** 直接读 391 MB int8 码本 +
+> 272 MB f16 嵌入表当 lm_head，不再常驻 1.46 GB fp32 层和 544 MB fp32 头：单 token 68 ms → **45 ms**，
+> 对话 **~22 tok/s**，prefill 0.27 s，加载 0.4 s，RSS 2.3 GB → **760 MB**；与 numpy 路径 logits 最大差
+> 4.8e-5、贪心输出逐位相同。`--backend auto|numpy|fast`，无 gcc 自动退回 numpy。见 [CHANGELOG-v1.3.0.md](CHANGELOG-v1.3.0.md)。
+
 > **v1.2.0 是全面检查：12× 解码提速。** attention 里 `np.sqrt(int)` 返回 `float64` 标量，把整条前向
 > 提升成 float64；修掉后单 token 800 ms → 68 ms，对话 **14–16 tok/s**。同时 KVCache 预分配、
 > 可选的 prompt-lookup 投机、serve 真逐 token SSE / stop / finish_reason。见 [CHANGELOG-v1.2.0.md](CHANGELOG-v1.2.0.md)。
@@ -100,11 +105,12 @@ python3 -m runtime.chat --repl          # 多轮，KV 跨轮复用，不重新 p
 
 ```
 混合专家模型（MoE）是一种将多个专家的知识和经验进行融合，以提高预测准确性的方法。
-prefill 1.8s | 25 tok in 1.6s = 15.30 tok/s
+prefill 0.27s | 25 tok in 1.1s = 22.3 tok/s      # v1.3.0 C 内核（默认，有 gcc 时）
+prefill 1.8s  | 25 tok in 1.6s = 15.30 tok/s     # --backend numpy（v1.2.0 修复 float64 泄漏后）
 ```
 
-2 核、4 GB、无 GPU，纯 numpy：**14–16 tok/s**（v1.2.0 修掉 attention 里的 float64 泄漏后，
-单 token 从 ~800 ms 降到 ~68 ms，12×；细节见 [Qwen实测.md §4](Qwen实测.md)）。
+2 核、4 GB、无 GPU：C 内核 **~22 tok/s**、RSS 760 MB、30-token prefill 0.27 s、加载 0.4 s；
+纯 numpy 路径 14–16 tok/s、RSS 2.3 GB。两条路径 logits 最大差 4.8e-5，贪心输出逐位相同。
 三个 prompt 与 transformers fp32 逐 logits 对照：**argmax 全对**、
 全词表最大偏差 0.49（int8 块量化造成，不是实现误差）；同一组 token id 下贪心生成
 **24 个 token 里前 22 个逐位相同**（另三个 prompt：18/18、25/25 逐位一致）。
@@ -119,7 +125,7 @@ python3 -m runtime.cli inspect  --model models/tiny_moe.hbe
 python3 -m runtime.cli generate --prompt "static int " --n 200 --spec 4
 python3 -m runtime.cli bench    --runs 3 --spec 2 4 6
 python3 -m runtime.cli parity   --steps 24
-python3 -m unittest discover -s tests -v      # 16 条 Qwen/运行时 + 9 条 tiny_moe + 33 条仿真
+python3 -m unittest discover -s tests -v      # 30 条（9 tiny_moe + 16 Qwen + 5 C 内核） + 33 条仿真
 ```
 
 两种执行模式跑的是**同一份 `forward` 代码**，差别只有一个参数：训练传权重字典，
@@ -129,7 +135,7 @@ python3 -m unittest discover -s tests -v      # 16 条 Qwen/运行时 + 9 条 ti
 ### 用任何 OpenAI 客户端接进来
 
 ```sh
-python3 -m runtime.serve --port 8080        # 加载 1.8 秒，纯标准库 http.server
+python3 -m runtime.serve --port 8080        # 加载 0.4 秒（C 内核；numpy 约 1.8 秒），纯标准库 http.server
 ```
 
 ```python

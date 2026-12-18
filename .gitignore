@@ -6,3 +6,5 @@ models/*.fp32.npz
 logs/
 models/qwen05b.hbe
 models/*.hbe.tmp
+
+runtime/_hbe_fast.so

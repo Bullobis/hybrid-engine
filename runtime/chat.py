@@ -105,7 +105,11 @@ def main():
     ap.add_argument("--top-k", type=int, default=0)
     ap.add_argument("--top-p", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--dev-layers", type=int, default=24)
+    ap.add_argument("--dev-layers", type=int, default=24,
+                    help="layers resident as fp32 (numpy backend only; < n_layer forces numpy)")
+    ap.add_argument("--backend", choices=["auto", "numpy", "fast"], default="auto",
+                    help="auto: C AVX-512 kernels when gcc is available, else numpy")
+    ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--max-pos", type=int, default=2048,
                     help="position limit (KV preallocates up to this; 50 MB per 2048)")
     ap.add_argument("--lookup", type=int, default=0,
@@ -116,10 +120,26 @@ def main():
 
     tok = Tokenizer.from_file(a.tok)
     t0 = time.perf_counter()
-    m = Qwen2(a.model, dev_layers=a.dev_layers, max_pos=a.max_pos)
+    used_fast = False
+    if a.backend == "fast" or (a.backend == "auto" and a.dev_layers >= 24):
+        try:
+            from .fastgemv import FastQwen2
+            m = FastQwen2(a.model, max_pos=a.max_pos, nthreads=a.threads)
+            used_fast = True
+        except Exception as e:                       # no gcc / no AVX-512 / build failed
+            if a.backend == "fast":
+                raise
+            print(f"[fast backend unavailable ({e}); using numpy]", flush=True)
+            m = Qwen2(a.model, dev_layers=a.dev_layers, max_pos=a.max_pos)
+    else:
+        m = Qwen2(a.model, dev_layers=a.dev_layers, max_pos=a.max_pos)
     load_s = time.perf_counter() - t0
-    print(f"[load {load_s:.1f}s] dev_layers={a.dev_layers} "
-          f"(max {m.cfg['n_layer']}), rp={a.rp}", flush=True)
+    if used_fast:
+        print(f"[load {load_s:.1f}s] backend=fast(avx512 c) threads={a.threads}, rp={a.rp}",
+              flush=True)
+    else:
+        print(f"[load {load_s:.1f}s] dev_layers={a.dev_layers} "
+              f"(max {m.cfg['n_layer']}), rp={a.rp}", flush=True)
     if a.repl:
         run_repl(m, tok, a)
         return

@@ -220,6 +220,9 @@ def main():
     ap.add_argument("--model", default="models/qwen05b.hbe")
     ap.add_argument("--tok", default="models/qwen05b.tokenizer.json")
     ap.add_argument("--dev-layers", type=int, default=24)
+    ap.add_argument("--backend", choices=["auto", "numpy", "fast"], default="auto",
+                    help="auto: C AVX-512 kernels when gcc is available, else numpy")
+    ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--max-pos", type=int, default=2048)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
@@ -228,7 +231,20 @@ def main():
     STATE["lock"] = threading.Lock()
     STATE["tok"] = Tokenizer.from_file(a.tok)
     t0 = time.perf_counter()
-    STATE["model"] = Qwen2(a.model, dev_layers=a.dev_layers, max_pos=a.max_pos)
+    m = None
+    if a.backend == "fast" or (a.backend == "auto" and a.dev_layers >= 24):
+        try:
+            from .fastgemv import FastQwen2
+            m = FastQwen2(a.model, max_pos=a.max_pos, nthreads=a.threads)
+            print("[serve] backend=fast(avx512 c)", flush=True)
+        except Exception as e:
+            if a.backend == "fast":
+                raise
+            print(f"[serve] fast backend unavailable ({e}); using numpy", flush=True)
+    if m is None:
+        m = Qwen2(a.model, dev_layers=a.dev_layers, max_pos=a.max_pos)
+    STATE["model"] = m
+    STATE["backend"] = "fast" if type(m).__name__ == "FastQwen2" else "numpy"
     print(f"[serve] loaded in {time.perf_counter()-t0:.1f}s, "
           f"http://{a.host}:{a.port}/v1  model={STATE['name']}", flush=True)
     ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()
