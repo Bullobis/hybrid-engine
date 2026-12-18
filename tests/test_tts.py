@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 HAVE_LIB = True
 try:
-    import piper_tts  # noqa: F401
-    import onnxruntime  # noqa: F401
+    from piper_tts import PiperVoice  # noqa: F401
+    from onnxruntime import InferenceSession  # noqa: F401
 except Exception:
     HAVE_LIB = False
 

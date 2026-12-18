@@ -120,7 +120,7 @@ class PiperTTS:
 
 
 def _split_sentences(text: str) -> list[str]:
-    out, cur = [], ""
+    out = []
     for m in _SENT.finditer(text.replace("\n", "。") if any(ord(c) > 0x2E80 for c in text) else text):
         s = m.group(1).strip()
         if not s:
@@ -135,7 +135,7 @@ def _split_sentences(text: str) -> list[str]:
 
 
 def to_pcm16(x: np.ndarray) -> np.ndarray:
-    return np.clip(x * 32767.0, -32768, 32767).astype(np.int16)
+    return np.clip(np.rint(x * 32767.0), -32768, 32767).astype(np.int16)
 
 
 def save_wav(path: str | Path, x: np.ndarray, sr: int) -> None:

@@ -14,7 +14,6 @@ def fetch(lang: str, force: bool = False) -> None:
     sub = REGISTRY[lang][0]
     onnx, js = voice_paths(lang)
     onnx.parent.mkdir(parents=True, exist_ok=True)
-    base = os.path.dirname(os.path.dirname(os.path.dirname(sub)))
     for fn, dst in ((sub + ".onnx", onnx), (sub + ".onnx.json", js)):
         if dst.exists() and not force:
             print(f"have {dst}"); continue
