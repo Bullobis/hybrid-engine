@@ -82,7 +82,7 @@ def load():
         lib.q35_head_i8.restype = None
         lib.q35_head_f16.argtypes = [vp, vp, vp,
                                      ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        lib.q35_delta_scan.argtypes = [vp] * 6 + [ctypes.c_int] * 4
+        lib.q35_delta_scan.argtypes = [vp] * 7 + [ctypes.c_int] * 4   # q,k,v,g,beta,S,out,T,H,K,V
         lib.q35_gelu_inplace.argtypes = [vp, ctypes.c_int]
         lib.q35_head_f16.restype = None
         lib.q35_has_avx512.restype = ctypes.c_int

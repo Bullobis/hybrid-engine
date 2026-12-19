@@ -1,8 +1,12 @@
 """OpenAI-compatible HTTP endpoint in front of the hand-written engine.
 
-    python3 -m runtime.serve --port 8080
+    python3 -m runtime.serve --port 8080                       # qwen2.5-0.5b (text)
+    python3 -m runtime.serve --engine q35                      # Qwen3.5-0.8B (text + image)
     curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \\
       -d '{"messages":[{"role":"user","content":"你好"}],"max_tokens":32}'
+
+With `--engine q35` a user message may carry one image as an OpenAI
+`image_url` data URI: {"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}.
 
 Only stdlib (`http.server`) and the engine.  Implemented endpoints:
 
@@ -34,7 +38,11 @@ from .qwen import ContextLengthError, Qwen2
 SYS = "You are a helpful assistant."
 IM_START, IM_END = 151644, 151645
 
-STATE = {"model": None, "tok": None, "name": "qwen2.5-0.5b-hbe", "lock": None}
+STATE = {"model": None, "tok": None, "name": "qwen2.5-0.5b-hbe", "lock": None,
+         "engine": "qwen2", "q35": None, "preprocess": None, "max_pos": 2048}
+
+Q35_EOS = {248044, 248045}          # <|endoftext|>, <|im_end|>
+IM_END = 151645
 
 
 def chatml(messages) -> str:
@@ -112,6 +120,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(400, f"{bad} is not supported by this engine")
         if req.get("n", 1) != 1:
             return self._err(400, "n>1 is not supported: the engine holds one KV cache")
+        if STATE["engine"] == "q35":
+            return self._chat_q35(req, messages)
+        return self._chat_qwen2(req, messages)
+
+    # ================================================================ qwen2.5 path
+    def _chat_qwen2(self, req, messages):
 
         max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 64)
         temperature = float(req.get("temperature", 0.0))
@@ -215,36 +229,277 @@ class Handler(BaseHTTPRequestHandler):
             "usage": usage, "_engine": engine})
 
 
+def _sample_logits(lg, temperature, top_k, top_p, rp, seen, rng):
+    """Repetition penalty -> temperature -> top_k -> top_p -> categorical (greedy if T=0)."""
+    lg = np.array(lg, dtype=np.float32, copy=True)
+    if rp and rp != 1.0 and seen:
+        idx = np.unique(np.asarray(seen, dtype=np.int64))
+        v = lg[idx]
+        lg[idx] = np.where(v > 0, v / rp, v * rp)
+    if temperature <= 1e-6:
+        return int(lg.argmax())
+    z = lg / temperature
+    if 0 < top_k < z.shape[0]:
+        kth = np.partition(z, -top_k)[-top_k]
+        z[z < kth] = -np.inf
+    z -= z.max()
+    p = np.exp(z)
+    p /= p.sum()
+    if 0.0 < top_p < 1.0:
+        order = np.argsort(-p)
+        csum = np.cumsum(p[order])
+        cut = int(np.searchsorted(csum, top_p)) + 1
+        mask = np.zeros(p.shape[0], dtype=bool)
+        mask[order[:cut]] = True
+        p = np.where(mask, p, 0.0)
+        p /= p.sum()
+    return int(rng.choice(p.shape[0], p=p))
+
+
+def _q35_messages(messages):
+    """OpenAI messages -> (template messages, [image data-URI strings])."""
+    tmsgs, images = [], []
+    for m in messages:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if isinstance(content, str):
+            tmsgs.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            raise ValueError("message content must be a string or a list")
+        parts = []
+        for it in content:
+            if not isinstance(it, dict):
+                raise ValueError("content parts must be objects")
+            typ = it.get("type", "")
+            if typ in ("image_url", "input_image", "image"):
+                url = it.get("image_url", it.get("image"))
+                if isinstance(url, dict):
+                    url = url.get("url")
+                if not isinstance(url, str) or not url:
+                    raise ValueError("image_url part needs image_url.url (data URI)")
+                parts.append({"type": "image"})
+                images.append(url)
+            elif typ in ("text", "input_text") or "text" in it:
+                parts.append({"type": "text", "text": it.get("text", "")})
+            else:
+                raise ValueError(f"unsupported content part type: {typ!r}")
+        tmsgs.append({"role": role, "content": parts})
+    return tmsgs, images
+
+
+def _decode_data_uri(url: str):
+    """data:image/...;base64,<b64> or bare base64 -> PIL RGB image."""
+    import base64
+    import io
+    from PIL import Image
+    s = url
+    if s.startswith("data:"):
+        head, sep, s = s.partition(",")
+        if not sep:
+            raise ValueError("malformed data URI")
+    try:
+        raw = base64.b64decode(s, validate=False)
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+    except Exception as e:
+        raise ValueError(f"cannot decode image: {e}")
+
+
+
+
+def _make_chat_q35(self, req, messages):
+    """Qwen3.5 path: chat template (jinja) + one optional image + greedy/sampled decode."""
+    import jinja2
+    chat = STATE["q35"]
+    m = chat.m
+    tok = STATE["tok"]
+    try:
+        tmsgs, images = _q35_messages(messages)
+        if len(images) > 1:
+            return self._err(400, "only one image per request is supported by this server")
+        env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True)
+        tpl = env.from_string(open(STATE["template"], encoding="utf-8").read())
+        text = tpl.render(messages=tmsgs, add_generation_prompt=True, add_vision_id=False)
+    except Exception as e:
+        return self._err(400, f"bad messages: {e}")
+    ids = tok.encode(text).ids
+    pix = grid = None
+    if images:
+        try:
+            img = _decode_data_uri(images[0])
+            pix, grid = STATE["preprocess"](img)
+        except Exception as e:
+            return self._err(400, f"bad image: {e}")
+        n_vis = pix.shape[0] // (m.merge ** 2)
+        out, seen = [], False
+        for t in ids:
+            if t == chat.image_id and not seen:
+                out.extend([t] * n_vis)
+                seen = True
+            else:
+                out.append(t)
+        if not seen:
+            return self._err(400, "image given but the rendered prompt has no image slot")
+        ids = out
+
+    max_pos = STATE["max_pos"]
+    if len(ids) >= max_pos:
+        return self._err(400, f"prompt has {len(ids)} tokens, max_pos is {max_pos}")
+    max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 64)
+    max_tokens = min(max_tokens, max_pos - len(ids))
+    temperature = float(req.get("temperature", 0.0))
+    top_p = float(req.get("top_p", 0.0))
+    top_k = int(req.get("top_k", 0))
+    rp = float(req.get("repetition_penalty", 1.0))
+    stop = req.get("stop") or []
+    if isinstance(stop, str):
+        stop = [stop]
+    stop = [x for x in stop if x]
+    stream = bool(req.get("stream"))
+    include_usage = bool((req.get("stream_options") or {}).get("include_usage"))
+
+    t0 = time.perf_counter()
+    cid = f"chatcmpl-hbe-{int(t0 * 1000)}"
+    created = int(t0)
+    base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": STATE["name"]}
+    sse = None
+    if stream:
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream; charset=utf-8")
+        self.send_header("cache-control", "no-cache")
+        self.send_header("transfer-encoding", "chunked")
+        self.end_headers()
+        sse = SseWriter(self.wfile)
+        sse.event({**base, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]})
+
+    state = {"emitted": "", "text": "", "stop_hit": False, "finish": "length"}
+    gen = []
+
+    def emit(new):
+        window = state["text"] + new
+        cut = min((window.find(x) for x in stop if x in window), default=-1)
+        if cut >= 0:
+            piece = window[len(state["text"]):cut]
+            state["text"] = window[:cut]
+            state["stop_hit"] = True
+            if stream and piece:
+                sse.event({**base, "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]})
+            return True
+        state["text"] = window
+        if stream and new:
+            sse.event({**base, "choices": [{"index": 0, "delta": {"content": new}, "finish_reason": None}]})
+        return False
+
+    rng = np.random.default_rng(int(req.get("seed", 0) or 0))
+    STATE["lock"].acquire()
+    try:
+        m.reset()
+        tp = time.perf_counter()
+        h, _ = m.forward(np.asarray(ids, dtype=np.int64), pix, grid)
+        prefill = time.perf_counter() - tp
+        td = time.perf_counter()
+        stopped = False
+        for _ in range(max_tokens):
+            lg = m.text.logits(h[-1:])[0]
+            nxt = _sample_logits(lg, temperature, top_k, top_p, rp, ids + gen, rng)
+            if nxt in Q35_EOS:
+                stopped = True
+                break
+            gen.append(nxt)
+            full = tok.decode(gen, skip_special_tokens=True)
+            if full.endswith("\ufffd"):          # half a UTF-8 / CJK char: wait for the next token
+                pass
+            else:
+                new = full[len(state["emitted"]):] if full.startswith(state["emitted"]) else full
+                state["emitted"] = full
+                if emit(new):
+                    break
+            if len(ids) + len(gen) >= max_pos:
+                break
+            h, _ = m.forward(np.asarray([nxt], dtype=np.int64))
+        decode = time.perf_counter() - td
+    finally:
+        STATE["lock"].release()
+
+    # flush any trailing text withheld because it ended in a replacement char
+    full = tok.decode(gen, skip_special_tokens=True)
+    if full.startswith(state["emitted"]) and len(full) > len(state["emitted"]) and not state["stop_hit"]:
+        emit(full[len(state["emitted"]):])
+    elapsed = time.perf_counter() - t0
+    finish = "stop" if (state["stop_hit"] or stopped) else "length"
+    n_new = len(gen)
+    usage = {"prompt_tokens": len(ids), "completion_tokens": n_new, "total_tokens": len(ids) + n_new}
+    engine = {"tok_per_s": round(n_new / max(decode, 1e-9), 2), "prefill_s": round(prefill, 2),
+              "wall_s": round(elapsed, 2), "backend": m.backend}
+    if stream:
+        sse.event({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                   "usage": usage, "_engine": engine})
+        if include_usage:
+            sse.event({**base, "choices": [], "usage": usage})
+        sse.done()
+        return
+    self._json(200, {
+        "id": cid, "object": "chat.completion", "created": created, "model": STATE["name"],
+        "choices": [{"index": 0, "finish_reason": finish,
+                     "message": {"role": "assistant", "content": state["text"]}}],
+        "usage": usage, "_engine": engine})
+
+
+Handler._chat_q35 = _make_chat_q35
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="models/qwen05b.hbe")
-    ap.add_argument("--tok", default="models/qwen05b.tokenizer.json")
+    ap.add_argument("--engine", choices=["auto", "qwen2", "q35"], default="auto",
+                    help="auto: q35 when --model looks like qwen35*, else qwen2")
+    ap.add_argument("--model", default=None, help="default: models/qwen05b.hbe or models/qwen35-q8.hbe")
+    ap.add_argument("--tok", default=None, help="tokenizer.json")
+    ap.add_argument("--template", default=None, help="chat_template.jinja (q35 only)")
     ap.add_argument("--dev-layers", type=int, default=24)
     ap.add_argument("--backend", choices=["auto", "numpy", "fast"], default="auto",
                     help="auto: C AVX-512 kernels when gcc is available, else numpy")
     ap.add_argument("--threads", type=int, default=2)
-    ap.add_argument("--max-pos", type=int, default=2048)
+    ap.add_argument("--max-pos", type=int, default=None, help="default 2048 (qwen2) / 4096 (q35)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     a = ap.parse_args()
 
+    eng = a.engine
+    if eng == "auto":
+        eng = "q35" if a.model and ("q35" in a.model or "qwen35" in a.model) else "qwen2"
+    if a.model is None:
+        a.model = "models/qwen35-q8.hbe" if eng == "q35" else "models/qwen05b.hbe"
+    if a.tok is None:
+        a.tok = "models/qwen35.tokenizer.json" if eng == "q35" else "models/qwen05b.tokenizer.json"
+    if a.max_pos is None:
+        a.max_pos = 4096 if eng == "q35" else 2048
+
     STATE["lock"] = threading.Lock()
-    STATE["tok"] = Tokenizer.from_file(a.tok)
     t0 = time.perf_counter()
-    m = None
-    if a.backend == "fast" or (a.backend == "auto" and a.dev_layers >= 24):
-        try:
-            from .fastgemv import FastQwen2
-            m = FastQwen2(a.model, max_pos=a.max_pos, nthreads=a.threads)
-            print("[serve] backend=fast(avx512 c)", flush=True)
-        except Exception as e:
-            if a.backend == "fast":
-                raise
-            print(f"[serve] fast backend unavailable ({e}); using numpy", flush=True)
-    if m is None:
-        m = Qwen2(a.model, dev_layers=a.dev_layers, max_pos=a.max_pos)
-    STATE["model"] = m
-    STATE["backend"] = "fast" if type(m).__name__ == "FastQwen2" else "numpy"
+    if eng == "q35":
+        from .q35.cli import Q35Chat
+        from .q35.image import preprocess
+        tpl = a.template or "models/qwen35.chat_template.jinja"
+        chat = Q35Chat(a.model, a.tok, tpl, backend=a.backend, nthreads=a.threads, max_pos=a.max_pos)
+        STATE.update(engine="q35", q35=chat, tok=chat.tok, name="qwen3.5-0.8b-hbe",
+                     template=tpl, preprocess=preprocess, max_pos=a.max_pos, model=chat.m)
+        print(f"[serve] engine=q35 backend={chat.m.backend} max_pos={a.max_pos}", flush=True)
+    else:
+        STATE["tok"] = Tokenizer.from_file(a.tok)
+        m = None
+        if a.backend == "fast" or (a.backend == "auto" and a.dev_layers >= 24):
+            try:
+                from .fastgemv import FastQwen2
+                m = FastQwen2(a.model, max_pos=a.max_pos, nthreads=a.threads)
+                print("[serve] backend=fast(avx512 c)", flush=True)
+            except Exception as e:
+                if a.backend == "fast":
+                    raise
+                print(f"[serve] fast backend unavailable ({e}); using numpy", flush=True)
+        if m is None:
+            m = Qwen2(a.model, dev_layers=a.dev_layers, max_pos=a.max_pos)
+        STATE.update(engine="qwen2", model=m, name="qwen2.5-0.5b-hbe", max_pos=a.max_pos)
+        STATE["backend"] = "fast" if type(m).__name__ == "FastQwen2" else "numpy"
     print(f"[serve] loaded in {time.perf_counter()-t0:.1f}s, "
           f"http://{a.host}:{a.port}/v1  model={STATE['name']}", flush=True)
     ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()

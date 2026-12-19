@@ -199,9 +199,9 @@ void q35_delta_scan(const float *q_, const float *k_, const float *v_,
 #pragma omp parallel for schedule(static)
     for (int h = 0; h < H; ++h) {
         float *Sh = S + (size_t)h * K * V;
-        float kv[Q35_MAXV] __attribute__((aligned(64)));
-        float oq[Q35_MAXV] __attribute__((aligned(64)));
-        float delta[Q35_MAXV] __attribute__((aligned(64)));
+        float kv[Q35_MAXV];   /* plain arrays: aligned(64) locals crashed when the call came from a non-main pthread (OpenMP outlined body) */
+        float oq[Q35_MAXV];
+        float delta[Q35_MAXV];
         if (V & 15) {
             for (int t = 0; t < T; ++t) {
                 const float gt = expf(g_[t * H + h]);
@@ -250,25 +250,25 @@ void q35_delta_scan(const float *q_, const float *k_, const float *v_,
                     __m512 sv = _mm512_mul_ps(gv, _mm512_loadu_ps(row + b * 16));
                     _mm512_storeu_ps(row + b * 16, sv);
                     _mm512_storeu_ps(kv + b * 16,
-                        _mm512_fmadd_ps(kk, sv, _mm512_load_ps(kv + b * 16)));
+                        _mm512_fmadd_ps(kk, sv, _mm512_loadu_ps(kv + b * 16)));
                     _mm512_storeu_ps(oq + b * 16,
-                        _mm512_fmadd_ps(qq, sv, _mm512_load_ps(oq + b * 16)));
+                        _mm512_fmadd_ps(qq, sv, _mm512_loadu_ps(oq + b * 16)));
                 }
             }
             for (int b = 0; b < nv; ++b) {
                 __m512 d = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt + b * 16),
-                                                       _mm512_load_ps(kv + b * 16)),
+                                                       _mm512_loadu_ps(kv + b * 16)),
                                          _mm512_set1_ps(bt));
-                _mm512_store_ps(delta + b * 16, d);
+                _mm512_storeu_ps(delta + b * 16, d);
                 _mm512_storeu_ps(out_ + ((size_t)t * H + h) * V + b * 16,
-                    _mm512_fmadd_ps(_mm512_set1_ps(qk), d, _mm512_load_ps(oq + b * 16)));
+                    _mm512_fmadd_ps(_mm512_set1_ps(qk), d, _mm512_loadu_ps(oq + b * 16)));
             }
             for (int i = 0; i < K; ++i) {
                 const __m512 kk = _mm512_set1_ps(kt[i]);
                 float *row = Sh + (size_t)i * V;
                 for (int b = 0; b < nv; ++b)
                     _mm512_storeu_ps(row + b * 16,
-                        _mm512_fmadd_ps(kk, _mm512_load_ps(delta + b * 16),
+                        _mm512_fmadd_ps(kk, _mm512_loadu_ps(delta + b * 16),
                                         _mm512_loadu_ps(row + b * 16)));
             }
         }
