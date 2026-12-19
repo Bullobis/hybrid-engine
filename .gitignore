@@ -18,3 +18,5 @@ models/whisper-tiny.hbe
 models/whisper.tokenizer.json
 
 models/voices/
+
+models/sd-turbo

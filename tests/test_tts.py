@@ -11,11 +11,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 HAVE_LIB = True
-try:
-    from piper_tts import PiperVoice  # noqa: F401
-    from onnxruntime import InferenceSession  # noqa: F401
-except Exception:
-    HAVE_LIB = False
+import importlib.util
+HAVE_LIB = bool(importlib.util.find_spec("piper_tts") and importlib.util.find_spec("onnxruntime"))
 
 ZH = ROOT / "models" / "voices" / "zh" / "zh_CN-huayan-medium.onnx"
 EN = ROOT / "models" / "voices" / "en" / "en_US-lessac-medium.onnx"
