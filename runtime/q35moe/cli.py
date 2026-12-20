@@ -38,13 +38,14 @@ def _rss_mb():
 
 class Q35MoeChat:
     def __init__(self, model_dir: str, backend: str = "auto", threads: int = 2,
-                 max_pos: int = 4096, verbose: bool = False, packed: str = "auto"):
+                 max_pos: int = 4096, verbose: bool = False, packed: str = "auto",
+                 prefetch: bool = True):
         from tokenizers import Tokenizer
         self.model_dir = model_dir
         self.tok = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
         self.template = os.path.join(model_dir, "chat_template.jinja")
         self.m = Q35MoeModel(model_dir, threads=threads, backend=backend,
-                             max_pos=max_pos, verbose=verbose, packed=packed)
+                             max_pos=max_pos, verbose=verbose, packed=packed, prefetch=prefetch)
         self.eos = STOP_DEFAULT | {self.m.config.get("eos_token_id", 248044)}
 
     def render(self, messages) -> str:
@@ -118,6 +119,8 @@ def main(argv=None) -> int:
     ap.add_argument("--max-pos", type=int, default=4096)
     ap.add_argument("--packed", default="auto", choices=("auto", "require", "none"),
                     help="use dense weights packed by runtime.q35moe.pack when present")
+    ap.add_argument("--no-prefetch", dest="prefetch", action="store_false",
+                    help="disable the mmap read-ahead of routed experts")
     ap.add_argument("--raw", action="store_true", help="no chat template")
     ap.add_argument("--report", action="store_true", help="print memory / speed report")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -125,7 +128,7 @@ def main(argv=None) -> int:
 
     t0 = time.perf_counter()
     chat = Q35MoeChat(args.model_dir, args.backend, args.threads, args.max_pos, args.verbose,
-                      packed=args.packed)
+                      packed=args.packed, prefetch=args.prefetch)
     load_s = time.perf_counter() - t0
     if args.backend == "cpp" and chat.m.backend != "cpp":
         raise SystemExit("--backend cpp requested but the C++ kernels are unavailable")

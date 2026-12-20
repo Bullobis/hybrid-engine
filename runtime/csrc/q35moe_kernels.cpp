@@ -17,15 +17,119 @@
 #include <cmath>
 #include <vector>
 #include <algorithm>
+#include <deque>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
+
+#include <unistd.h>
 
 #if defined(__AVX512F__)
 #include <immintrin.h>
 #define Q35MOE_AVX512 1
+#define Q35MOE_AVX2 1
+#elif defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define Q35MOE_AVX512 0
+#define Q35MOE_AVX2 1
 #else
 #define Q35MOE_AVX512 0
+#define Q35MOE_AVX2 0
 #endif
 
 extern "C" int q35moe_has_avx512(void) { return Q35MOE_AVX512; }
+extern "C" int q35moe_has_avx2(void) { return Q35MOE_AVX2; }
+
+/* Asynchronous read-ahead of weight ranges (normally inside a read-only file mmap).
+ * MADV_WILLNEED turned out to block for the whole range on this kernel (measured
+ * ~190 MB/s for a 200 MB range), so prefetching is done by one background worker
+ * thread that touches the first byte of every 4 KiB page: the page faults happen
+ * in the worker while the main thread keeps computing, and the pages stay mapped
+ * in the (shared) address space, so the GEMV that follows finds them present.
+ * Requests are queued in order and served one range at a time. */
+namespace {
+struct PfRange { const char *p; size_t len; };
+struct PfState {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<PfRange> q;
+    bool busy = false;
+    bool started = false;
+};
+/* Intentionally never destroyed: a waiting worker thread must not race with the
+ * static destructors of a mutex / condvar during process exit. */
+PfState &pf_state() {
+    static PfState *s = new PfState();
+    return *s;
+}
+
+void pf_worker() {
+    PfState &S = pf_state();
+    const size_t ps = 4096;
+    for (;;) {
+        PfRange r;
+        {
+            std::unique_lock<std::mutex> lk(S.mu);
+            S.cv.wait(lk, [&S] { return !S.q.empty(); });
+            r = S.q.front();
+            S.q.pop_front();
+            S.busy = true;
+        }
+        volatile unsigned char sink = 0;
+        const volatile char *p = r.p;
+        const volatile char *end = r.p + r.len;
+        for (; p < end; p += ps) sink ^= *p;
+        (void)sink;
+        std::lock_guard<std::mutex> lk(S.mu);
+        if (S.q.empty()) {
+            S.busy = false;
+            S.cv.notify_all();
+        }
+    }
+}
+}  // namespace
+
+extern "C" void q35moe_prefetch_range(const void *ptr, size_t len) {
+    if (!ptr || !len) return;
+    PfState &S = pf_state();
+    const uintptr_t ps = 4096;
+    uintptr_t a = (uintptr_t)ptr & ~(ps - 1);
+    uintptr_t b = ((uintptr_t)ptr + len + ps - 1) & ~(ps - 1);
+    std::lock_guard<std::mutex> lk(S.mu);
+    if (!S.started) {
+        S.started = true;
+        std::thread(pf_worker).detach();
+    }
+    S.q.push_back(PfRange{(const char *)a, (size_t)(b - a)});
+    S.cv.notify_one();
+}
+
+/* Drop everything that is still queued (the range currently being touched is
+ * finished first).  Called at the start of each layer so a slow disk can never
+ * build up a backlog of stale ranges from earlier layers / tokens. */
+extern "C" void q35moe_prefetch_clear(void) {
+    PfState &S = pf_state();
+    std::lock_guard<std::mutex> lk(S.mu);
+    S.q.clear();
+}
+
+/* Block until every queued prefetch range has been touched (used before the
+ * underlying mappings are closed and by tests). */
+extern "C" void q35moe_prefetch_flush(void) {
+    PfState &S = pf_state();
+    std::unique_lock<std::mutex> lk(S.mu);
+    if (!S.started) return;
+    S.cv.wait(lk, [&S] { return S.q.empty() && !S.busy; });
+}
+
+#if Q35MOE_AVX2 && !Q35MOE_AVX512
+static inline float q35moe_hsum256(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+#endif
 
 /* ------------------------------------------------------------------ bf16 */
 static inline float bf16_to_f32(uint16_t u) {
@@ -54,6 +158,15 @@ extern "C" void q35moe_bf16_gemv(const float *x, const uint16_t *w, float *y,
                 acc = _mm512_fmadd_ps(f, _mm512_loadu_ps(xr + k), acc);
             }
             s = _mm512_reduce_add_ps(acc);
+#elif Q35MOE_AVX2
+            __m256 acc = _mm256_setzero_ps();
+            for (; k + 8 <= K; k += 8) {
+                __m128i h = _mm_loadu_si128((const __m128i *)(wr + k));
+                __m256i i32 = _mm256_cvtepu16_epi32(h);
+                __m256 f = _mm256_castsi256_ps(_mm256_slli_epi32(i32, 16));
+                acc = _mm256_fmadd_ps(f, _mm256_loadu_ps(xr + k), acc);
+            }
+            s = q35moe_hsum256(acc);
 #endif
             for (; k < K; ++k) s += bf16_to_f32(wr[k]) * xr[k];
             y[(size_t)t * N + n] = s;
@@ -94,9 +207,9 @@ static inline float fp16_to_f32(uint16_t h) {
  * The group accumulator is scaled only once per group, and q is kept integral
  * until the float conversion in the FMA. Access to qweight is fully sequential
  * (row k8 is N int32 = contiguous) so a cold expert streams from disk once. */
-static void gptq4_gemv_t_range(const float *x, const int32_t *qw, const int32_t *qz,
-                               const uint16_t *sc16, float *y, int K, int N, int G,
-                               int o0, int o1, int zoff) {
+static void gptq4_gemv_t_range_generic(const float *x, const int32_t *qw, const int32_t *qz,
+                                       const uint16_t *sc16, float *y, int K, int N, int G,
+                                       int o0, int o1, int zoff) {
     const int ng = K / G;
     const int rpg = G / 8;
     const int W = o1 - o0;
@@ -112,11 +225,35 @@ static void gptq4_gemv_t_range(const float *x, const int32_t *qw, const int32_t 
             const float *xr = xg + (size_t)r * 8;
             int o = 0;
 #if Q35MOE_AVX512
+            /* 32 output columns per step: two independent accumulator chains
+             * (a0/a1) hide the FMA latency that one serial chain would expose. */
             const __m512 x0 = _mm512_set1_ps(xr[0]), x1 = _mm512_set1_ps(xr[1]);
             const __m512 x2 = _mm512_set1_ps(xr[2]), x3 = _mm512_set1_ps(xr[3]);
             const __m512 x4 = _mm512_set1_ps(xr[4]), x5 = _mm512_set1_ps(xr[5]);
             const __m512 x6 = _mm512_set1_ps(xr[6]), x7 = _mm512_set1_ps(xr[7]);
             const __m512i m15 = _mm512_set1_epi32(0xF);
+#define Q35MOE_Q4_FMA512(a, v, j, sh) \
+            (a) = _mm512_fmadd_ps( \
+                _mm512_cvtepi32_ps((sh) == 0 ? _mm512_and_si512((v), m15) \
+                                             : _mm512_and_si512(_mm512_srli_epi32((v), (sh)), m15)), \
+                x##j, (a))
+            for (; o + 32 <= W; o += 32) {
+                __m512i v0 = _mm512_loadu_si512((const __m512i *)(row + o));
+                __m512i v1 = _mm512_loadu_si512((const __m512i *)(row + o + 16));
+                __m512 a0 = _mm512_loadu_ps(acc.data() + o);
+                __m512 a1 = _mm512_loadu_ps(acc.data() + o + 16);
+                Q35MOE_Q4_FMA512(a0, v0, 0, 0);  Q35MOE_Q4_FMA512(a1, v1, 0, 0);
+                Q35MOE_Q4_FMA512(a0, v0, 1, 4);  Q35MOE_Q4_FMA512(a1, v1, 1, 4);
+                Q35MOE_Q4_FMA512(a0, v0, 2, 8);  Q35MOE_Q4_FMA512(a1, v1, 2, 8);
+                Q35MOE_Q4_FMA512(a0, v0, 3, 12); Q35MOE_Q4_FMA512(a1, v1, 3, 12);
+                Q35MOE_Q4_FMA512(a0, v0, 4, 16); Q35MOE_Q4_FMA512(a1, v1, 4, 16);
+                Q35MOE_Q4_FMA512(a0, v0, 5, 20); Q35MOE_Q4_FMA512(a1, v1, 5, 20);
+                Q35MOE_Q4_FMA512(a0, v0, 6, 24); Q35MOE_Q4_FMA512(a1, v1, 6, 24);
+                Q35MOE_Q4_FMA512(a0, v0, 7, 28); Q35MOE_Q4_FMA512(a1, v1, 7, 28);
+                _mm512_storeu_ps(acc.data() + o, a0);
+                _mm512_storeu_ps(acc.data() + o + 16, a1);
+            }
+#undef Q35MOE_Q4_FMA512
             for (; o + 16 <= W; o += 16) {
                 __m512i v = _mm512_loadu_si512((const __m512i *)(row + o));
                 __m512 a = _mm512_loadu_ps(acc.data() + o);
@@ -130,6 +267,60 @@ static void gptq4_gemv_t_range(const float *x, const int32_t *qw, const int32_t 
                 a = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(v, 28)), x7, a);
                 _mm512_storeu_ps(acc.data() + o, a);
             }
+#elif Q35MOE_AVX2
+            /* 32 output columns per step with four independent FMA chains (a0..a3);
+             * 8-wide tail follows.  xr[j] is broadcast once per j and reused by all
+             * four chains, which keeps register pressure under the 16-ymm budget. */
+            const __m256 x0 = _mm256_set1_ps(xr[0]), x1 = _mm256_set1_ps(xr[1]);
+            const __m256 x2 = _mm256_set1_ps(xr[2]), x3 = _mm256_set1_ps(xr[3]);
+            const __m256 x4 = _mm256_set1_ps(xr[4]), x5 = _mm256_set1_ps(xr[5]);
+            const __m256 x6 = _mm256_set1_ps(xr[6]), x7 = _mm256_set1_ps(xr[7]);
+            const __m256i m15 = _mm256_set1_epi32(0xF);
+#define Q35MOE_Q4_FMA256(a, v, j, sh) \
+            (a) = _mm256_fmadd_ps( \
+                _mm256_cvtepi32_ps((sh) == 0 ? _mm256_and_si256((v), m15) \
+                                             : _mm256_and_si256(_mm256_srli_epi32((v), (sh)), m15)), \
+                x##j, (a))
+            for (; o + 32 <= W; o += 32) {
+                __m256i v0 = _mm256_loadu_si256((const __m256i *)(row + o));
+                __m256i v1 = _mm256_loadu_si256((const __m256i *)(row + o + 8));
+                __m256i v2 = _mm256_loadu_si256((const __m256i *)(row + o + 16));
+                __m256i v3 = _mm256_loadu_si256((const __m256i *)(row + o + 24));
+                __m256 a0 = _mm256_loadu_ps(acc.data() + o);
+                __m256 a1 = _mm256_loadu_ps(acc.data() + o + 8);
+                __m256 a2 = _mm256_loadu_ps(acc.data() + o + 16);
+                __m256 a3 = _mm256_loadu_ps(acc.data() + o + 24);
+                Q35MOE_Q4_FMA256(a0, v0, 0, 0);  Q35MOE_Q4_FMA256(a1, v1, 0, 0);
+                Q35MOE_Q4_FMA256(a2, v2, 0, 0);  Q35MOE_Q4_FMA256(a3, v3, 0, 0);
+                Q35MOE_Q4_FMA256(a0, v0, 1, 4);  Q35MOE_Q4_FMA256(a1, v1, 1, 4);
+                Q35MOE_Q4_FMA256(a2, v2, 1, 4);  Q35MOE_Q4_FMA256(a3, v3, 1, 4);
+                Q35MOE_Q4_FMA256(a0, v0, 2, 8);  Q35MOE_Q4_FMA256(a1, v1, 2, 8);
+                Q35MOE_Q4_FMA256(a2, v2, 2, 8);  Q35MOE_Q4_FMA256(a3, v3, 2, 8);
+                Q35MOE_Q4_FMA256(a0, v0, 3, 12); Q35MOE_Q4_FMA256(a1, v1, 3, 12);
+                Q35MOE_Q4_FMA256(a2, v2, 3, 12); Q35MOE_Q4_FMA256(a3, v3, 3, 12);
+                Q35MOE_Q4_FMA256(a0, v0, 4, 16); Q35MOE_Q4_FMA256(a1, v1, 4, 16);
+                Q35MOE_Q4_FMA256(a2, v2, 4, 16); Q35MOE_Q4_FMA256(a3, v3, 4, 16);
+                Q35MOE_Q4_FMA256(a0, v0, 5, 20); Q35MOE_Q4_FMA256(a1, v1, 5, 20);
+                Q35MOE_Q4_FMA256(a2, v2, 5, 20); Q35MOE_Q4_FMA256(a3, v3, 5, 20);
+                Q35MOE_Q4_FMA256(a0, v0, 6, 24); Q35MOE_Q4_FMA256(a1, v1, 6, 24);
+                Q35MOE_Q4_FMA256(a2, v2, 6, 24); Q35MOE_Q4_FMA256(a3, v3, 6, 24);
+                Q35MOE_Q4_FMA256(a0, v0, 7, 28); Q35MOE_Q4_FMA256(a1, v1, 7, 28);
+                Q35MOE_Q4_FMA256(a2, v2, 7, 28); Q35MOE_Q4_FMA256(a3, v3, 7, 28);
+                _mm256_storeu_ps(acc.data() + o, a0);
+                _mm256_storeu_ps(acc.data() + o + 8, a1);
+                _mm256_storeu_ps(acc.data() + o + 16, a2);
+                _mm256_storeu_ps(acc.data() + o + 24, a3);
+            }
+            for (; o + 8 <= W; o += 8) {
+                __m256i v = _mm256_loadu_si256((const __m256i *)(row + o));
+                __m256 a = _mm256_loadu_ps(acc.data() + o);
+                Q35MOE_Q4_FMA256(a, v, 0, 0);  Q35MOE_Q4_FMA256(a, v, 1, 4);
+                Q35MOE_Q4_FMA256(a, v, 2, 8);  Q35MOE_Q4_FMA256(a, v, 3, 12);
+                Q35MOE_Q4_FMA256(a, v, 4, 16); Q35MOE_Q4_FMA256(a, v, 5, 20);
+                Q35MOE_Q4_FMA256(a, v, 6, 24); Q35MOE_Q4_FMA256(a, v, 7, 28);
+                _mm256_storeu_ps(acc.data() + o, a);
+            }
+#undef Q35MOE_Q4_FMA256
 #endif
             for (; o < W; ++o) {
                 uint32_t v = (uint32_t)row[o];
@@ -154,6 +345,16 @@ static void gptq4_gemv_t_range(const float *x, const int32_t *qw, const int32_t 
                                      _mm512_mul_ps(_mm512_loadu_ps(zf), _mm512_set1_ps(sumx)));
             _mm512_storeu_ps(y + o0 + o, _mm512_fmadd_ps(s, a, _mm512_loadu_ps(y + o0 + o)));
         }
+#elif Q35MOE_AVX2
+        for (; o + 8 <= W; o += 8) {
+            __m256 s = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(scg + o)));
+            const uint32_t w0 = (uint32_t)qzg[o / 8];
+            float zf[8];
+            for (int j = 0; j < 8; ++j) zf[j] = (float)(((w0 >> (4 * j)) & 0xF) + zoff);
+            __m256 a = _mm256_sub_ps(_mm256_loadu_ps(acc.data() + o),
+                                     _mm256_mul_ps(_mm256_loadu_ps(zf), _mm256_set1_ps(sumx)));
+            _mm256_storeu_ps(y + o0 + o, _mm256_fmadd_ps(s, a, _mm256_loadu_ps(y + o0 + o)));
+        }
 #endif
         for (; o < W; ++o) {
             float s = fp16_to_f32(scg[o]);
@@ -162,6 +363,130 @@ static void gptq4_gemv_t_range(const float *x, const int32_t *qw, const int32_t 
         }
     }
 }
+
+#if Q35MOE_AVX2
+/* Fused kernel for output blocks whose width is a multiple of 32.
+ * Loop order is (column block of 32, group, 8-value row): the 32 accumulators
+ * stay in vector registers for the whole group (no acc[] array in memory) and
+ * the scale/zero epilogue runs immediately, so per group the memory traffic is
+ * only the packed weights, the scales/zeros and one read-modify-write of y.
+ * The generic kernel above is kept for blocks that are not a multiple of 32. */
+static void gptq4_gemv_t_range_fast32(const float *x, const int32_t *qw, const int32_t *qz,
+                                      const uint16_t *sc16, float *y, int K, int N, int G,
+                                      int o0, int o1, int zoff) {
+    const int ng = K / G;
+    const int rpg = G / 8;
+    const int W = o1 - o0;
+    for (int n = 0; n < W; ++n) y[o0 + n] = 0.0f;   /* the kernel accumulates into y */
+    float sumx[4096];
+    for (int g = 0; g < ng; ++g) {
+        const float *xg = x + (size_t)g * G;
+        float s = 0.0f;
+        for (int k = 0; k < G; ++k) s += xg[k];
+        sumx[g] = s;
+    }
+    for (int o = 0; o < W; o += 32) {
+        const int col = o0 + o;
+        for (int g = 0; g < ng; ++g) {
+            const float *xg = x + (size_t)g * G;
+            const uint16_t *scg = sc16 + (size_t)g * N + col;
+            const int32_t *qzg = qz + (size_t)g * (N / 8) + col / 8;
+            const float sx = sumx[g];
+            float *yp = y + col;
+#if Q35MOE_AVX512
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+            const __m512i m15 = _mm512_set1_epi32(0xF);
+            for (int r = 0; r < rpg; ++r) {
+                const float *xr = xg + (size_t)r * 8;
+                const int32_t *row = qw + ((size_t)g * rpg + r) * N + col;
+                __m512i v0 = _mm512_loadu_si512((const __m512i *)(row));
+                __m512i v1 = _mm512_loadu_si512((const __m512i *)(row + 16));
+#define Q35MOE_F512(a, v, j, sh) do { \
+                    const __m512 xj = _mm512_set1_ps(xr[(j)]); \
+                    __m512i t = ((sh) == 0) ? _mm512_and_si512((v), m15) \
+                                            : _mm512_and_si512(_mm512_srli_epi32((v), (sh)), m15); \
+                    (a) = _mm512_fmadd_ps(_mm512_cvtepi32_ps(t), xj, (a)); \
+                } while (0)
+                Q35MOE_F512(a0, v0, 0, 0);  Q35MOE_F512(a1, v1, 0, 0);
+                Q35MOE_F512(a0, v0, 1, 4);  Q35MOE_F512(a1, v1, 1, 4);
+                Q35MOE_F512(a0, v0, 2, 8);  Q35MOE_F512(a1, v1, 2, 8);
+                Q35MOE_F512(a0, v0, 3, 12); Q35MOE_F512(a1, v1, 3, 12);
+                Q35MOE_F512(a0, v0, 4, 16); Q35MOE_F512(a1, v1, 4, 16);
+                Q35MOE_F512(a0, v0, 5, 20); Q35MOE_F512(a1, v1, 5, 20);
+                Q35MOE_F512(a0, v0, 6, 24); Q35MOE_F512(a1, v1, 6, 24);
+                Q35MOE_F512(a0, v0, 7, 28); Q35MOE_F512(a1, v1, 7, 28);
+            }
+#undef Q35MOE_F512
+            for (int c = 0; c < 32; c += 16) {
+                __m512 s = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(scg + c)));
+                const uint32_t w0 = (uint32_t)qzg[c / 8];
+                const uint32_t w1 = (uint32_t)qzg[c / 8 + 1];
+                float zf[16];
+                for (int j = 0; j < 8; ++j) {
+                    zf[j] = (float)(((w0 >> (4 * j)) & 0xF) + zoff);
+                    zf[8 + j] = (float)(((w1 >> (4 * j)) & 0xF) + zoff);
+                }
+                __m512 ac = c == 0 ? a0 : a1;
+                __m512 v = _mm512_sub_ps(ac, _mm512_mul_ps(_mm512_loadu_ps(zf), _mm512_set1_ps(sx)));
+                _mm512_storeu_ps(yp + c, _mm512_fmadd_ps(s, v, _mm512_loadu_ps(yp + c)));
+            }
+#else  /* AVX2 + FMA */
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            const __m256i m15 = _mm256_set1_epi32(0xF);
+            for (int r = 0; r < rpg; ++r) {
+                const float *xr = xg + (size_t)r * 8;
+                const int32_t *row = qw + ((size_t)g * rpg + r) * N + col;
+                __m256i v0 = _mm256_loadu_si256((const __m256i *)(row));
+                __m256i v1 = _mm256_loadu_si256((const __m256i *)(row + 8));
+                __m256i v2 = _mm256_loadu_si256((const __m256i *)(row + 16));
+                __m256i v3 = _mm256_loadu_si256((const __m256i *)(row + 24));
+#define Q35MOE_F256(a, v, xj, sh) do { \
+                    __m256i t = ((sh) == 0) ? _mm256_and_si256((v), m15) \
+                                            : _mm256_and_si256(_mm256_srli_epi32((v), (sh)), m15); \
+                    (a) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(t), (xj), (a)); \
+                } while (0)
+#define Q35MOE_F256_J(j, sh) do { \
+                    const __m256 xj = _mm256_broadcast_ss(xr + (j)); \
+                    Q35MOE_F256(a0, v0, xj, (sh)); Q35MOE_F256(a1, v1, xj, (sh)); \
+                    Q35MOE_F256(a2, v2, xj, (sh)); Q35MOE_F256(a3, v3, xj, (sh)); \
+                } while (0)
+                Q35MOE_F256_J(0, 0);  Q35MOE_F256_J(1, 4);
+                Q35MOE_F256_J(2, 8);  Q35MOE_F256_J(3, 12);
+                Q35MOE_F256_J(4, 16); Q35MOE_F256_J(5, 20);
+                Q35MOE_F256_J(6, 24); Q35MOE_F256_J(7, 28);
+#undef Q35MOE_F256_J
+#undef Q35MOE_F256
+            }
+            for (int c = 0; c < 32; c += 8) {
+                __m256 s = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(scg + c)));
+                const uint32_t w0 = (uint32_t)qzg[c / 8];
+                float zf[8];
+                for (int j = 0; j < 8; ++j) zf[j] = (float)(((w0 >> (4 * j)) & 0xF) + zoff);
+                __m256 ac = c == 0 ? a0 : (c == 8 ? a1 : (c == 16 ? a2 : a3));
+                __m256 v = _mm256_sub_ps(ac, _mm256_mul_ps(_mm256_loadu_ps(zf), _mm256_set1_ps(sx)));
+                _mm256_storeu_ps(yp + c, _mm256_fmadd_ps(s, v, _mm256_loadu_ps(yp + c)));
+            }
+#endif
+        }
+    }
+}
+
+static void gptq4_gemv_t_range(const float *x, const int32_t *qw, const int32_t *qz,
+                               const uint16_t *sc16, float *y, int K, int N, int G,
+                               int o0, int o1, int zoff) {
+    if (((o1 - o0) & 31) == 0 && (o0 & 31) == 0 && (K / G) <= 4096)
+        gptq4_gemv_t_range_fast32(x, qw, qz, sc16, y, K, N, G, o0, o1, zoff);
+    else
+        gptq4_gemv_t_range_generic(x, qw, qz, sc16, y, K, N, G, o0, o1, zoff);
+}
+#else
+static void gptq4_gemv_t_range(const float *x, const int32_t *qw, const int32_t *qz,
+                               const uint16_t *sc16, float *y, int K, int N, int G,
+                               int o0, int o1, int zoff) {
+    gptq4_gemv_t_range_generic(x, qw, qz, sc16, y, K, N, G, o0, o1, zoff);
+}
+#endif
 
 extern "C" void q35moe_gptq4_gemv(const float *x, const int32_t *qw, const int32_t *qz,
                                   const uint16_t *sc16, float *y,
@@ -204,6 +529,14 @@ extern "C" void q35moe_int8_gemv(const float *x, const int8_t *w, const float *s
                 acc = _mm512_fmadd_ps(f, _mm512_loadu_ps(xr + k), acc);
             }
             s = _mm512_reduce_add_ps(acc);
+#elif Q35MOE_AVX2
+            __m256 acc = _mm256_setzero_ps();
+            for (; k + 8 <= K; k += 8) {
+                __m128i b8 = _mm_loadl_epi64((const __m128i *)(wr + k));
+                __m256 f = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b8));
+                acc = _mm256_fmadd_ps(f, _mm256_loadu_ps(xr + k), acc);
+            }
+            s = q35moe_hsum256(acc);
 #endif
             for (; k < K; ++k) s += (float)wr[k] * xr[k];
             y[(size_t)t * N + n] = s * scales[n];
@@ -276,6 +609,60 @@ extern "C" void q35moe_delta_scan(const float *q_, const float *k_, const float 
                     _mm512_storeu_ps(row + b * 16,
                         _mm512_fmadd_ps(kk, _mm512_loadu_ps(delta + b * 16),
                                         _mm512_loadu_ps(row + b * 16)));
+                for (int j = vt0; j < V; ++j) row[j] += kt[i] * delta[j];
+            }
+        }
+#elif Q35MOE_AVX2
+        const int nv = V >> 3;
+        const int vt0 = nv * 8;                /* scalar tail when V is not a multiple of 8 */
+        for (int t = 0; t < T; ++t) {
+            const float gval = expf(g_[t * Hv + h]);
+            const __m256 gv = _mm256_set1_ps(gval);
+            const float *kt = k_ + ((size_t)t * Hk + hk) * K;
+            const float *qt = q_ + ((size_t)t * Hk + hk) * K;
+            const float *vt = v_ + ((size_t)t * Hv + h) * V;
+            const float bt = beta_[t * Hv + h];
+            float qk = 0.0f;
+            for (int j = 0; j < V; ++j) { kv[j] = 0.0f; oq[j] = 0.0f; }
+            for (int i = 0; i < K; ++i) {
+                const __m256 kk = _mm256_set1_ps(kt[i]);
+                const __m256 qq = _mm256_set1_ps(qt[i]);
+                qk += kt[i] * qt[i];
+                float *row = Sh + (size_t)i * V;
+                for (int b = 0; b < nv; ++b) {
+                    __m256 sv = _mm256_mul_ps(gv, _mm256_loadu_ps(row + b * 8));
+                    _mm256_storeu_ps(row + b * 8, sv);
+                    _mm256_storeu_ps(kv + b * 8,
+                        _mm256_fmadd_ps(kk, sv, _mm256_loadu_ps(kv + b * 8)));
+                    _mm256_storeu_ps(oq + b * 8,
+                        _mm256_fmadd_ps(qq, sv, _mm256_loadu_ps(oq + b * 8)));
+                }
+                for (int j = vt0; j < V; ++j) {
+                    float sv = gval * row[j];
+                    row[j] = sv;
+                    kv[j] += kt[i] * sv;
+                    oq[j] += qt[i] * sv;
+                }
+            }
+            for (int b = 0; b < nv; ++b) {
+                __m256 d = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(vt + b * 8),
+                                                       _mm256_loadu_ps(kv + b * 8)),
+                                         _mm256_set1_ps(bt));
+                _mm256_storeu_ps(delta + b * 8, d);
+                _mm256_storeu_ps(out_ + ((size_t)t * Hv + h) * V + b * 8,
+                    _mm256_fmadd_ps(_mm256_set1_ps(qk), d, _mm256_loadu_ps(oq + b * 8)));
+            }
+            for (int j = vt0; j < V; ++j) {
+                delta[j] = (vt[j] - kv[j]) * bt;
+                out_[(size_t)(t * Hv + h) * V + j] = oq[j] + qk * delta[j];
+            }
+            for (int i = 0; i < K; ++i) {
+                const __m256 kk = _mm256_set1_ps(kt[i]);
+                float *row = Sh + (size_t)i * V;
+                for (int b = 0; b < nv; ++b)
+                    _mm256_storeu_ps(row + b * 8,
+                        _mm256_fmadd_ps(kk, _mm256_loadu_ps(delta + b * 8),
+                                        _mm256_loadu_ps(row + b * 8)));
                 for (int j = vt0; j < V; ++j) row[j] += kt[i] * delta[j];
             }
         }

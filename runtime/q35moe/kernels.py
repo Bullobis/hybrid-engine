@@ -1,7 +1,9 @@
 """C++17 kernels for the Qwen3.5-MoE runtime (built on demand with g++).
 
 Primary path: ``runtime/csrc/q35moe_kernels.cpp`` compiled to
-``_q35moe_kernels.so`` (AVX-512 when the host has it, plain C otherwise).
+``_q35moe_kernels.so``: AVX-512+FMA when the host has it, an explicit AVX2+FMA
+path when it only has AVX2, plain C otherwise.  Set ``HBE_Q35MOE_KERNEL_SO`` to
+load a prebuilt library instead (e.g. an AVX2 build to test on an AVX-512 host).
 Pure-numpy fallbacks with the same semantics keep the runtime usable on
 machines without a compiler; ``Kernels.backend`` reports which one is live.
 """
@@ -31,7 +33,7 @@ def build(force: bool = False):
         fd, tmp = tempfile.mkstemp(suffix=".so", dir=_HERE)
         os.close(fd)
         cmd = ["g++", "-O3", "-march=native", "-fopenmp", "-shared", "-fPIC",
-               "-std=c++17", "-o", tmp, _SRC, "-lm"]
+               "-std=c++17", "-o", tmp, _SRC, "-lm", "-pthread"]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
         if r.returncode != 0:
             r = subprocess.run([c for c in cmd if c != "-march=native"],
@@ -60,13 +62,24 @@ def load():
     if _tried:
         return _lib
     _tried = True
-    p = build()
+    p = os.environ.get("HBE_Q35MOE_KERNEL_SO") or build()
     if not p:
         return None
     try:
         lib = ctypes.CDLL(p)
         vp, ci = ctypes.c_void_p, ctypes.c_int
         lib.q35moe_has_avx512.restype = ci
+        if hasattr(lib, "q35moe_has_avx2"):
+            lib.q35moe_has_avx2.restype = ci
+        if hasattr(lib, "q35moe_prefetch_range"):
+            lib.q35moe_prefetch_range.argtypes = [vp, ctypes.c_size_t]
+            lib.q35moe_prefetch_range.restype = None
+        if hasattr(lib, "q35moe_prefetch_flush"):
+            lib.q35moe_prefetch_flush.argtypes = []
+            lib.q35moe_prefetch_flush.restype = None
+        if hasattr(lib, "q35moe_prefetch_clear"):
+            lib.q35moe_prefetch_clear.argtypes = []
+            lib.q35moe_prefetch_clear.restype = None
         lib.q35moe_bf16_gemv.argtypes = [vp, vp, vp, ci, ci, ci]
         lib.q35moe_gptq4_gemv.argtypes = [vp, vp, vp, vp, vp, ci, ci, ci, ci, ci]
         lib.q35moe_int8_gemv.argtypes = [vp, vp, vp, vp, ci, ci, ci]
@@ -80,6 +93,11 @@ def load():
     except (OSError, AttributeError):
         _lib = None
     return _lib
+
+
+def lib_has_avx2(lib) -> bool:
+    f = getattr(lib, "q35moe_has_avx2", None)
+    return bool(f()) if f is not None else False
 
 
 # --------------------------------------------------------------------------- numpy fallbacks
@@ -136,6 +154,32 @@ class Kernels:
         self.lib = load() if lib == "auto" else lib
         self.backend = "cpp" if self.lib is not None else "numpy"
         self.avx512 = bool(self.lib.q35moe_has_avx512()) if self.lib is not None else False
+        self.avx2 = bool(lib_has_avx2(self.lib)) if self.lib is not None else False
+        self._prefetch_range = (self.lib.q35moe_prefetch_range
+                                if self.lib is not None and hasattr(self.lib, "q35moe_prefetch_range")
+                                else None)
+
+    PREFETCH_MIN_BYTES = 64 * 1024
+
+    def prefetch(self, arr: np.ndarray) -> None:
+        """Queue a (normally mmap-backed) weight array for background read-ahead.
+        Tiny buffers are skipped: they cost nothing to fault in, and keeping the
+        background worker away from short-lived heap arrays avoids touching
+        memory that may already have been freed by the time the worker runs."""
+        if self._prefetch_range is not None and arr.nbytes >= self.PREFETCH_MIN_BYTES:
+            self._prefetch_range(arr.ctypes.data, arr.nbytes)
+
+    def clear_prefetch(self) -> None:
+        """Forget all queued (not yet started) prefetch ranges."""
+        f = getattr(self.lib, "q35moe_prefetch_clear", None) if self.lib is not None else None
+        if f is not None:
+            f()
+
+    def flush_prefetch(self) -> None:
+        """Wait until all queued read-ahead ranges have been touched."""
+        f = getattr(self.lib, "q35moe_prefetch_flush", None) if self.lib is not None else None
+        if f is not None:
+            f()
 
     # -- y[T,N] = x[T,K] @ W[N,K]^T, W is bf16 stored as uint16
     def bf16_gemv(self, x: np.ndarray, w: np.ndarray, y: np.ndarray | None = None):

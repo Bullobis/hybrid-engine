@@ -6,6 +6,15 @@
 
 > 这是调度/驻留策略原型，**不是** GPU kernel 实现，也不是三个上游引擎的 fork。上游 Rust/C++ 引擎需要 CUDA/Metal/Vulkan 与真实 NVMe 设备；本仓库把决定成败的那一层——「预取命中率 vs 投机读放大」——抽出来做成可测量、可复现的东西。
 
+> **v1.8.0 给内核加了手写 AVX2+FMA 路径、32 列寄存器驻留的 Q4 GEMV 快路径，以及 MoE 专家后台预读。**
+> 没有 AVX-512 的普通 x86（Haswell 及之后，含 12–14 代 Intel、Zen1–Zen3）现在走手写 AVX2+FMA 内核而不是
+> 编译器自动向量化回退：专家矩阵 GEMV 单线程 3.49 → **6.67 GB/s**，2 线程达 **11.9 GB/s**，与 AVX-512 构建同档；
+> `lm_head`（K=2048,N=248320）2 线程 56 ms（AVX-512 构建）/ 59 ms（AVX2 构建）。路由 top-k 算出后即把本层
+> 命中专家的 `qweight/qzeros/scales` 交给一个后台线程逐页预读（每层清空陈旧队列，`--no-prefetch` 可关）。
+> 真实 Qwen4-35B-A3B：两种构建输出逐 token 一致（` Paris, and the capital of`），2 核共享 VM 上
+> decode 0.42–0.71 tok/s（宿主 load 1–2.6，抖动大），VmHWM ~3.0–3.3 GB。测试 32 passed, 2 skipped（两套库）。
+> 见 [CHANGELOG-v1.8.0.md](CHANGELOG-v1.8.0.md)。
+
 > **v1.7.0 加上了 Qwen4-35B-A3B（`qwen4_moe`）文本运行时 `runtime/qwen4moe/`。** 权重为社区 GPTQ-Int4
 > `palmfuture/Qwen4-35B-A3B-GPTQ-Int4`（20 个分片 66.95 GB、127 336 个张量，专家 int4 group 32）。
 > 从零实现 40 层：30 层 GatedDeltaNet + 10 层 QSA 索引注意力、**hyper-connections**（4 条残差流）、

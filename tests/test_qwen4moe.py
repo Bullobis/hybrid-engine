@@ -157,3 +157,51 @@ def test_real_checkpoint_smoke():
     assert lg.shape == (m.vocab,)
     assert np.isfinite(lg).all()
     assert tok.decode([int(lg.argmax())]) == " Paris" 
+
+# --------------------------------------------------------------------------- kernels / prefetch
+def test_avx2_build_and_prefetch(tmp_path):
+    """The AVX2-only build (no AVX-512F compiled in) must match the reference
+    logits, and the background prefetch API must be usable on any array."""
+    import shutil
+    import subprocess
+    from runtime.q35moe.kernels import Kernels, _SRC
+
+    k = Kernels(threads=2)
+    assert isinstance(k.avx2, bool) and isinstance(k.avx512, bool)
+    buf = np.zeros(1 << 16, dtype=np.float32)
+    k.prefetch(buf)
+    k.clear_prefetch()
+    k.prefetch(buf)
+    k.flush_prefetch()                      # blocks until the worker touched every page
+    if k.lib is None:
+        pytest.skip("C++ kernels unavailable")
+    if shutil.which("g++") is None:
+        pytest.skip("g++ unavailable")
+    so = tmp_path / "k_avx2.so"
+    r = subprocess.run(["g++", "-O3", "-march=x86-64-v3", "-fopenmp", "-shared", "-fPIC",
+                        "-std=c++17", _SRC, "-o", str(so), "-lm", "-pthread"],
+                       capture_output=True, text=True, timeout=240)
+    if r.returncode != 0:
+        pytest.skip("AVX2 build failed: " + r.stderr[:200])
+    code = r"""
+import os, sys, numpy as np
+sys.path.insert(0, os.environ["HBE_ROOT"])
+from runtime.qwen4moe.model import Qwen4MoeModel
+tiny = os.environ["HBE_TINY"]
+m = Qwen4MoeModel(tiny, threads=2, backend="cpp", max_pos=64, packed="none", prefetch=True)
+assert m.backend == "cpp"
+assert m.lib.avx512 is False and m.lib.avx2 is True, (m.lib.avx512, m.lib.avx2)
+r = np.load(os.path.join(tiny, "reference.npz"))
+lg = m.logits(m.forward(r["ids"]))
+assert lg.shape == r["logits_full"].shape
+d = float(np.abs(lg - r["logits_full"]).max())
+assert d < 1e-4, d
+assert np.array_equal(lg.argmax(-1), r["logits_full"].argmax(-1))
+m.lib.flush_prefetch()
+print("ok", d)
+"""
+    env = dict(os.environ, HBE_Q35MOE_KERNEL_SO=str(so), HBE_ROOT=ROOT, HBE_TINY=TINY)
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
+                         text=True, timeout=240)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert out.stdout.strip().startswith("ok")

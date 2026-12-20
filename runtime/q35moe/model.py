@@ -72,7 +72,8 @@ class MRoPE:
 
 class Q35MoeModel:
     def __init__(self, model_dir: str, threads: int | None = None, backend: str = "auto",
-                 max_pos: int = 4096, verbose: bool = False, packed: str = "auto"):
+                 max_pos: int = 4096, verbose: bool = False, packed: str = "auto",
+                 prefetch: bool = True):
         self.model_dir = os.fspath(model_dir)
         with open(os.path.join(self.model_dir, "config.json")) as f:
             self.config = json.load(f)
@@ -122,6 +123,7 @@ class Q35MoeModel:
         elif packed == "require":
             raise FileNotFoundError(f"packed weights requested but {pman} is missing (run runtime.q35moe.pack)")
         self.max_pos = int(max_pos)
+        self.prefetch = bool(prefetch)
         self._small: dict[str, np.ndarray] = {}
         self._verify_expert_layout()
         self._init_state()
@@ -130,7 +132,8 @@ class Q35MoeModel:
             pk = ("none" if self.packed is None else
                   f"q{self.packed_manifest['bits']} x{len(self.packed_manifest['weights'])}")
             print(f"[q35moe] {n} tensors, backend={self.backend} avx512={self.lib.avx512} "
-                  f"layers={self.n_layer} experts={self.n_expert}x{self.topk} packed_dense={pk}")
+                  f"avx2={self.lib.avx2} layers={self.n_layer} experts={self.n_expert}x{self.topk} "
+                  f"packed_dense={pk} prefetch={self.prefetch and self.lib._prefetch_range is not None}")
 
     def _verify_expert_layout(self):
         """g_idx must be contiguous groups (desc_act=false); checked on one tensor."""
@@ -282,18 +285,28 @@ class Q35MoeModel:
         return self.lib.gptq4_gemv(x, qw, self.ck.get(prefix + "qzeros"),
                                    self.ck.get(prefix + "scales"), K, N, self.gptq_group)
 
+    def _prefetch_experts(self, p, idx):
+        """Async read-ahead (background worker thread, page by page) of every routed expert's weights; the
+        routing is known before any expert GEMV runs so all top-k experts of this
+        layer are requested at once and overlap with the shared-expert compute."""
+        if not self.prefetch or self.lib._prefetch_range is None:
+            return
+        # one batch per layer: stale ranges from earlier layers are dropped so a
+        # slow disk never accumulates a backlog
+        self.lib.clear_prefetch()
+        for e in np.unique(np.asarray(idx)).tolist():
+            ep = p + f"experts.{int(e)}."
+            for proj in ("gate_proj.", "up_proj.", "down_proj."):
+                for suf in ("qweight", "qzeros", "scales"):
+                    name = ep + proj + suf
+                    if name in self.ck:
+                        self.lib.prefetch(self.ck.get(name))
+
     def _mlp(self, x, i, trace=None):
         p = f"{_LANG}layers.{i}.mlp."
         T = x.shape[0]
-        # shared expert (always active)
-        sg = self._lin(x, p + "shared_expert.gate_proj.weight")
-        su = self._lin(x, p + "shared_expert.up_proj.weight")
-        sh = self.lib.silu_mul(sg, su)
-        sh = self._lin(sh, p + "shared_expert.down_proj.weight")
-        sw = 1.0 / (1.0 + np.exp(-self._lin(x, p + "shared_expert_gate.weight")))
-        out = np.ascontiguousarray(sh * sw, dtype=np.float32)
-
-        # router: softmax -> top-k -> renormalise
+        # router: softmax -> top-k -> renormalise (first, so the expert read-ahead
+        # can start before the shared expert / expert GEMVs run)
         logits = self._lin(x, p + "gate.weight")                # (T, 256)
         z = logits - logits.max(-1, keepdims=True)
         probs = np.exp(z)
@@ -301,6 +314,14 @@ class Q35MoeModel:
         idx = np.argpartition(-probs, self.topk - 1, axis=-1)[:, :self.topk]
         vals = np.take_along_axis(probs, idx, -1)
         vals = vals / vals.sum(-1, keepdims=True)
+        self._prefetch_experts(p, idx)
+        # shared expert (always active)
+        sg = self._lin(x, p + "shared_expert.gate_proj.weight")
+        su = self._lin(x, p + "shared_expert.up_proj.weight")
+        sh = self.lib.silu_mul(sg, su)
+        sh = self._lin(sh, p + "shared_expert.down_proj.weight")
+        sw = 1.0 / (1.0 + np.exp(-self._lin(x, p + "shared_expert_gate.weight")))
+        out = np.ascontiguousarray(sh * sw, dtype=np.float32)
 
         for t in range(T):
             xt = np.ascontiguousarray(x[t:t + 1], dtype=np.float32)
