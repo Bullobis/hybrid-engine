@@ -8,6 +8,8 @@ models/qwen05b.hbe
 models/qwen35.hbe
 models/qwen35-q8.hbe
 runtime/q35/_q35_gemm.so
+runtime/q35moe/_q35moe_kernels.so
+qwen35moe/
 models/*.hbe.tmp
 
 runtime/_hbe_fast.so

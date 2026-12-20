@@ -6,6 +6,15 @@
 
 > 这是调度/驻留策略原型，**不是** GPU kernel 实现，也不是三个上游引擎的 fork。上游 Rust/C++ 引擎需要 CUDA/Metal/Vulkan 与真实 NVMe 设备；本仓库把决定成败的那一层——「预取命中率 vs 投机读放大」——抽出来做成可测量、可复现的东西。
 
+> **v1.6.0 把 35B 级 MoE 在 2 核 / 4 GB / 无 GPU / 105 MB/s 磁盘上真的跑起来了。** 新增 `runtime/q35moe/`：
+> 从零实现 **Qwen3.5-35B-A3B**（官方 GPTQ-Int4，14 分片 24.5 GB）：`mmap` 按需缺页加载（只读 header，0.5 s）、
+> C++17/AVX-512 内核（GPTQ int4 GEMV / bf16 GEMV / int8 GEMV / GQA delta_scan）、
+> 稠密层 q4 打包（4.4 GB bf16 → 994 MB，251 个矩阵含 `lm_head`）。实测：prompt `The capital of France is`
+> → ` Paris.`；prefill 5 tok 34.9 s，decode **0.30 tok/s**（热态单 token 1.0 s），比原始 bf16 稠密的
+> 37 s/token 快 **≈35×**；RssAnon 227 MB、VmHWM 3.18 GB。与 HF `Qwen3_5MoeForCausalLM` 逐 logit 对拍
+> max|diff| 4.2e-7。见 [QWEN35MOE.md](QWEN35MOE.md) 与 [CHANGELOG-v1.6.0.md](CHANGELOG-v1.6.0.md)。
+> 测试 79 → **87 条**（+8 q35moe）。
+
 > **v1.5.0 补齐另外三种模态。** `runtime/whisper/` 从零实现 Whisper-tiny 语音识别（对 HF transformers
 > 逐 token 一致，`jfk.flac` 编码 0.93 s + 解码 1.1 s）；`runtime/tts/` 接 Piper VITS 中/英文语音合成
 > （RTF 0.64，Whisper 回转可懂）；`runtime/diffusion/` 从零实现 **sd-turbo 文生图**整条 numpy 管线
@@ -143,7 +152,7 @@ python3 -m runtime.cli inspect  --model models/tiny_moe.hbe
 python3 -m runtime.cli generate --prompt "static int " --n 200 --spec 4
 python3 -m runtime.cli bench    --runs 3 --spec 2 4 6
 python3 -m runtime.cli parity   --steps 24
-python3 -m unittest discover -s tests -v      # v1.5.0：79 条（模型/权重缺失的自动跳过） + 33 条仿真
+python3 -m unittest discover -s tests -v      # v1.6.0：87 条（模型/权重缺失的自动跳过） + 33 条仿真
 ```
 
 两种执行模式跑的是**同一份 `forward` 代码**，差别只有一个参数：训练传权重字典，
@@ -187,6 +196,7 @@ print(c.chat.completions.create(model="qwen2.5-0.5b-hbe",
 | [对比与取舍.md](对比与取舍.md) | 仿真层与真引擎各自答什么问题，以及这一轮把哪些「坏」改掉了 |
 | [QWEN35.md](QWEN35.md) | Qwen3.5-0.8B 原生多模态：DeltaNet+GQA 文本塔、视觉塔、M-RoPE、HBQ3 容器与 AVX-512 内核 |
 | [MODALITIES.md](MODALITIES.md) | Whisper ASR / Piper TTS / sd-turbo 文生图 / serve q35 的架构、数值对齐、实测与限制 |
+| [QWEN35MOE.md](QWEN35MOE.md) | Qwen3.5-35B-A3B：按需加载、GPTQ int4 专家、C++ 内核、稠密 q4 打包与 4 GB 机器实测 |
 | `runtime_results.json` · `tier_spec_results.json` · `qwen_tier_results.json` | 运行时全部原始结果 |
 | [基准报告.md](基准报告.md) · [校准报告.md](校准报告.md) · [相图报告.md](相图报告.md) | 三组实验报告 |
 | `benchmark_results.json` · `calibration_results.json` · `phase_results.json` · `io_results.json` | 全部原始结果（含两个文件系统的 IO 实测与页缓存自检） |
