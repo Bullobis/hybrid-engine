@@ -6,6 +6,19 @@
 
 > 这是调度/驻留策略原型，**不是** GPU kernel 实现，也不是三个上游引擎的 fork。上游 Rust/C++ 引擎需要 CUDA/Metal/Vulkan 与真实 NVMe 设备；本仓库把决定成败的那一层——「预取命中率 vs 投机读放大」——抽出来做成可测量、可复现的东西。
 
+> **v1.7.0 加上了 Qwen4-35B-A3B（`qwen4_moe`）文本运行时 `runtime/qwen4moe/`。** 权重为社区 GPTQ-Int4
+> `palmfuture/Qwen4-35B-A3B-GPTQ-Int4`（20 个分片 66.95 GB、127 336 个张量，专家 int4 group 32）。
+> 从零实现 40 层：30 层 GatedDeltaNet + 10 层 QSA 索引注意力、**hyper-connections**（4 条残差流）、
+> **PLE n-gram 嵌入**（16 个 head × 128 分片的 41 GB 哈希表，mmap 每 token 只缺页 16 行 × 256 B）、
+> MoE 256 专家 top-8 + shared expert；共用 C++17/AVX-512 内核（给 GPTQ int4 GEMV 加了零点偏移参数
+> `zoff`，加载时自动判别 zero / zero−1 两种存储约定）。稠密层 q4 group-32 打包后 **1.3 GB**（425 个矩阵），
+> 实测：raw prompt `The capital of France is` → **` Paris, and the capital of Italy is`**；chat 模板问答
+> 输出正确；prefill 5 tok 14.9–28.3 s、logits 3.0 s、decode **0.47–0.55 tok/s**（热态单 token ~2 s）、
+> 加载 0.6–1.1 s、VmHWM **3.33 GB**（4 GB 无 swap）；与 bf16 稠密比 top-1 相同、top-10 重合 8/10、
+> KL=0.133。与 HF `Qwen4MoeForCausalLM`（transformers 5.27.1）在 tiny 夹具上逐 logit 对拍 max|diff| 3–4e-8
+> （含 QSA top-k 选择路径与增量状态）。见 [QWEN4.md](QWEN4.md) 与 [CHANGELOG-v1.7.0.md](CHANGELOG-v1.7.0.md)。
+> 测试 +9 项（`tests/test_qwen4moe.py`，含 1 项真实权重冒烟，设 `QWEN4MOE_DIR` 运行）。
+
 > **v1.6.0 把 35B 级 MoE 在 2 核 / 4 GB / 无 GPU / 105 MB/s 磁盘上真的跑起来了。** 新增 `runtime/q35moe/`：
 > 从零实现 **Qwen3.5-35B-A3B**（官方 GPTQ-Int4，14 分片 24.5 GB）：`mmap` 按需缺页加载（只读 header，0.5 s）、
 > C++17/AVX-512 内核（GPTQ int4 GEMV / bf16 GEMV / int8 GEMV / GQA delta_scan）、
@@ -153,6 +166,7 @@ python3 -m runtime.cli generate --prompt "static int " --n 200 --spec 4
 python3 -m runtime.cli bench    --runs 3 --spec 2 4 6
 python3 -m runtime.cli parity   --steps 24
 python3 -m unittest discover -s tests -v      # v1.6.0：87 条（模型/权重缺失的自动跳过） + 33 条仿真
+python3 -m pytest tests/test_qwen4moe.py -q     # v1.7.0：9 项（8 通过 + 1 真实权重 skip；设 QWEN4MOE_DIR 全通过）
 ```
 
 两种执行模式跑的是**同一份 `forward` 代码**，差别只有一个参数：训练传权重字典，
@@ -197,6 +211,7 @@ print(c.chat.completions.create(model="qwen2.5-0.5b-hbe",
 | [QWEN35.md](QWEN35.md) | Qwen3.5-0.8B 原生多模态：DeltaNet+GQA 文本塔、视觉塔、M-RoPE、HBQ3 容器与 AVX-512 内核 |
 | [MODALITIES.md](MODALITIES.md) | Whisper ASR / Piper TTS / sd-turbo 文生图 / serve q35 的架构、数值对齐、实测与限制 |
 | [QWEN35MOE.md](QWEN35MOE.md) | Qwen3.5-35B-A3B：按需加载、GPTQ int4 专家、C++ 内核、稠密 q4 打包与 4 GB 机器实测 |
+| [QWEN4.md](QWEN4.md) | Qwen4-35B-A3B：hyper-connections、PLE n-gram、QSA 索引注意力、GPTQ int4 专家零点约定、稠密 q4 g32 打包与 4 GB 机器实测 |
 | `runtime_results.json` · `tier_spec_results.json` · `qwen_tier_results.json` | 运行时全部原始结果 |
 | [基准报告.md](基准报告.md) · [校准报告.md](校准报告.md) · [相图报告.md](相图报告.md) | 三组实验报告 |
 | `benchmark_results.json` · `calibration_results.json` · `phase_results.json` · `io_results.json` | 全部原始结果（含两个文件系统的 IO 实测与页缓存自检） |

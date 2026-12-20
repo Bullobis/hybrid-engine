@@ -79,7 +79,7 @@ def quant_q8(u16: np.ndarray, block: int = 4096):
 def quant_q4(u16: np.ndarray, G: int = 128, block: int = 4096):
     """(N,K) bf16 -> AutoGPTQ int4 (qweight, qzeros, scales_f16), kernel layout."""
     N, K = u16.shape
-    assert K % G == 0 and N % 16 == 0
+    assert K % G == 0 and N % 8 == 0
     ng = K // G
     qw = np.zeros((K // 8, N), dtype=np.uint32)
     sc16 = np.empty((ng, N), dtype=np.float16)

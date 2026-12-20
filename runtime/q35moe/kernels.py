@@ -68,7 +68,7 @@ def load():
         vp, ci = ctypes.c_void_p, ctypes.c_int
         lib.q35moe_has_avx512.restype = ci
         lib.q35moe_bf16_gemv.argtypes = [vp, vp, vp, ci, ci, ci]
-        lib.q35moe_gptq4_gemv.argtypes = [vp, vp, vp, vp, vp, ci, ci, ci, ci]
+        lib.q35moe_gptq4_gemv.argtypes = [vp, vp, vp, vp, vp, ci, ci, ci, ci, ci]
         lib.q35moe_int8_gemv.argtypes = [vp, vp, vp, vp, ci, ci, ci]
         lib.q35moe_delta_scan.argtypes = [vp] * 7 + [ci] * 5
         lib.q35moe_silu_mul.argtypes = [vp, vp, ci]
@@ -92,22 +92,25 @@ def _np_bf16_gemv(x, w, y):
     y[...] = x @ _bf16_rows_to_f32(np.asarray(w)).T
 
 
-def _gptq4_dequant(qw, qz, sc, K, N, G):
-    """Reference dequantiser (also used by the tests): returns W (K, N) f32."""
+def _gptq4_dequant(qw, qz, sc, K, N, G, zoff=0):
+    """Reference dequantiser (also used by the tests): returns W (K, N) f32.
+    ``zoff`` is added to the packed zero points (1 for AutoGPTQ/gptqmodel files
+    that store zero-1, 0 when the zero point is stored directly)."""
     ng = K // G
     sh = np.array([[0, 4, 8, 12, 16, 20, 24, 28]], dtype=np.uint32)
     q = (qw[:, :, None].astype(np.uint32) >> sh) & 0xF          # (K/8, N, 8)
     q = q.transpose(0, 2, 1).reshape(-1, N)[:K].astype(np.float32)  # (K, N)
     z = (qz[:, :, None].astype(np.uint32) >> sh) & 0xF          # (ng, N/8, 8)
-    z = z.reshape(ng, N).astype(np.float32)
+    z = z.reshape(ng, N).astype(np.float32) + np.float32(zoff)
     zero = np.repeat(z, G, axis=0)
     scale = np.repeat(np.asarray(sc, dtype=np.float32), G, axis=0)
     return (q - zero) * scale
 
 
-def _np_gptq4_gemv(x, qw, qz, sc, y, K, N, G):
+def _np_gptq4_gemv(x, qw, qz, sc, y, K, N, G, zoff=0):
+    W = _gptq4_dequant(qw, qz, sc, K, N, G, zoff)
     for t in range(x.shape[0]):
-        y[t] = x[t] @ _gptq4_dequant(qw, qz, sc, K, N, G)
+        y[t] = x[t] @ W
 
 
 def _np_delta_scan(q, k, v, g, beta, S, out):
@@ -165,7 +168,7 @@ class Kernels:
         return y
 
     # -- y[T,N] = x[T,K] @ dequant(qw)^T  (AutoGPTQ int4, group G, symmetric)
-    def gptq4_gemv(self, x, qw, qz, sc, K, N, G, y=None):
+    def gptq4_gemv(self, x, qw, qz, sc, K, N, G, y=None, zoff=0):
         x = np.ascontiguousarray(x, dtype=np.float32)
         T = x.shape[0]
         if y is None:
@@ -175,9 +178,9 @@ class Kernels:
             assert qz.dtype == np.int32 and qz.flags.c_contiguous
             assert sc.dtype == np.float16 and sc.flags.c_contiguous
             self.lib.q35moe_gptq4_gemv(x.ctypes.data, qw.ctypes.data, qz.ctypes.data,
-                                       sc.ctypes.data, y.ctypes.data, T, K, N, G)
+                                       sc.ctypes.data, y.ctypes.data, T, K, N, G, int(zoff))
         else:
-            _np_gptq4_gemv(x, qw, qz, sc, y, K, N, G)
+            _np_gptq4_gemv(x, qw, qz, sc, y, K, N, G, int(zoff))
         return y
 
     def delta_scan(self, q, k, v, g, beta, S, out=None):

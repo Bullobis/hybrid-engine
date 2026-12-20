@@ -22,3 +22,7 @@ models/whisper.tokenizer.json
 models/voices/
 
 models/sd-turbo
+
+runtime/qwen4moe/_qwen4moe_kernels.so
+/qwen4moe/
+models/qwen4_tiny/

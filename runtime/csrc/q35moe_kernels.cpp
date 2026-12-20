@@ -61,6 +61,28 @@ extern "C" void q35moe_bf16_gemv(const float *x, const uint16_t *w, float *y,
     }
 }
 
+/* IEEE half -> float (scalar tail of the int4 kernel; the AVX-512 path uses cvtph). */
+static inline float fp16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu, mant = h & 0x3FFu, f;
+    if (exp == 0) {
+        if (mant == 0) f = sign;
+        else {
+            exp = 127 - 15 + 1;
+            while (!(mant & 0x400u)) { mant <<= 1; exp--; }
+            mant &= 0x3FFu;
+            f = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        f = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float r;
+    memcpy(&r, &f, 4);
+    return r;
+}
+
 /* ------------------------------------------------------------------ GPTQ int4 */
 /* Layout (AutoGPTQ, bits=4, sym, desc_act=false):
  *   qweight (K/8, N) int32 : qweight[k8, o] packs W[k8*8 + j, o] in nibble j (LSB first)
@@ -74,7 +96,7 @@ extern "C" void q35moe_bf16_gemv(const float *x, const uint16_t *w, float *y,
  * (row k8 is N int32 = contiguous) so a cold expert streams from disk once. */
 static void gptq4_gemv_t_range(const float *x, const int32_t *qw, const int32_t *qz,
                                const uint16_t *sc16, float *y, int K, int N, int G,
-                               int o0, int o1) {
+                               int o0, int o1, int zoff) {
     const int ng = K / G;
     const int rpg = G / 8;
     const int W = o1 - o0;
@@ -125,8 +147,8 @@ static void gptq4_gemv_t_range(const float *x, const int32_t *qw, const int32_t 
             float zf[16];
             const uint32_t w0 = (uint32_t)qzg[o / 8], w1 = (uint32_t)qzg[o / 8 + 1];
             for (int j = 0; j < 8; ++j) {
-                zf[j] = (float)((w0 >> (4 * j)) & 0xF);
-                zf[8 + j] = (float)((w1 >> (4 * j)) & 0xF);
+                zf[j] = (float)(((w0 >> (4 * j)) & 0xF) + zoff);
+                zf[8 + j] = (float)(((w1 >> (4 * j)) & 0xF) + zoff);
             }
             __m512 a = _mm512_sub_ps(_mm512_loadu_ps(acc.data() + o),
                                      _mm512_mul_ps(_mm512_loadu_ps(zf), _mm512_set1_ps(sumx)));
@@ -134,8 +156,8 @@ static void gptq4_gemv_t_range(const float *x, const int32_t *qw, const int32_t 
         }
 #endif
         for (; o < W; ++o) {
-            float s = (float)scg[o];
-            float z = (float)(((uint32_t)qzg[o / 8] >> (4 * (o % 8))) & 0xF);
+            float s = fp16_to_f32(scg[o]);
+            float z = (float)((((uint32_t)qzg[o / 8] >> (4 * (o % 8))) & 0xF) + zoff);
             y[o0 + o] += s * (acc[o] - z * sumx);
         }
     }
@@ -143,7 +165,9 @@ static void gptq4_gemv_t_range(const float *x, const int32_t *qw, const int32_t 
 
 extern "C" void q35moe_gptq4_gemv(const float *x, const int32_t *qw, const int32_t *qz,
                                   const uint16_t *sc16, float *y,
-                                  int T, int K, int N, int G) {
+                                  int T, int K, int N, int G, int zoff) {
+    /* zoff: added to every packed zero point.  AutoGPTQ-style checkpoints (e.g.
+     * gptqmodel output) store zero-1, so the caller passes zoff=1 there. */
     /* Column-block split (128 outputs each): a hot GEMV uses both cores; a cold
      * expert still streams each qweight row exactly once (blocks are disjoint). */
     const int BLK = 128;
@@ -155,7 +179,7 @@ extern "C" void q35moe_gptq4_gemv(const float *x, const int32_t *qw, const int32
         for (int b = 0; b < nb; ++b) {
             const int o0 = b * BLK;
             const int o1 = o0 + BLK < N ? o0 + BLK : N;
-            gptq4_gemv_t_range(xt, qw, qz, sc16, yt, K, N, G, o0, o1);
+            gptq4_gemv_t_range(xt, qw, qz, sc16, yt, K, N, G, o0, o1, zoff);
         }
     }
 }
@@ -203,8 +227,10 @@ extern "C" void q35moe_delta_scan(const float *q_, const float *k_, const float 
         float kv[Q35MOE_MAXV], oq[Q35MOE_MAXV], delta[Q35MOE_MAXV];
 #if Q35MOE_AVX512
         const int nv = V >> 4;
+        const int vt0 = nv * 16;               /* scalar tail when V is not a multiple of 16 */
         for (int t = 0; t < T; ++t) {
-            const __m512 gv = _mm512_set1_ps(expf(g_[t * Hv + h]));
+            const float gval = expf(g_[t * Hv + h]);
+            const __m512 gv = _mm512_set1_ps(gval);
             const float *kt = k_ + ((size_t)t * Hk + hk) * K;
             const float *qt = q_ + ((size_t)t * Hk + hk) * K;
             const float *vt = v_ + ((size_t)t * Hv + h) * V;
@@ -224,6 +250,12 @@ extern "C" void q35moe_delta_scan(const float *q_, const float *k_, const float 
                     _mm512_storeu_ps(oq + b * 16,
                         _mm512_fmadd_ps(qq, sv, _mm512_loadu_ps(oq + b * 16)));
                 }
+                for (int j = vt0; j < V; ++j) {
+                    float sv = gval * row[j];
+                    row[j] = sv;
+                    kv[j] += kt[i] * sv;
+                    oq[j] += qt[i] * sv;
+                }
             }
             for (int b = 0; b < nv; ++b) {
                 __m512 d = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vt + b * 16),
@@ -233,6 +265,10 @@ extern "C" void q35moe_delta_scan(const float *q_, const float *k_, const float 
                 _mm512_storeu_ps(out_ + ((size_t)t * Hv + h) * V + b * 16,
                     _mm512_fmadd_ps(_mm512_set1_ps(qk), d, _mm512_loadu_ps(oq + b * 16)));
             }
+            for (int j = vt0; j < V; ++j) {
+                delta[j] = (vt[j] - kv[j]) * bt;
+                out_[(size_t)(t * Hv + h) * V + j] = oq[j] + qk * delta[j];
+            }
             for (int i = 0; i < K; ++i) {
                 const __m512 kk = _mm512_set1_ps(kt[i]);
                 float *row = Sh + (size_t)i * V;
@@ -240,6 +276,7 @@ extern "C" void q35moe_delta_scan(const float *q_, const float *k_, const float 
                     _mm512_storeu_ps(row + b * 16,
                         _mm512_fmadd_ps(kk, _mm512_loadu_ps(delta + b * 16),
                                         _mm512_loadu_ps(row + b * 16)));
+                for (int j = vt0; j < V; ++j) row[j] += kt[i] * delta[j];
             }
         }
 #else
