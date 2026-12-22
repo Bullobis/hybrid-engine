@@ -67,6 +67,20 @@ class SafetensorsDir:
         self._views[name] = arr
         return arr
 
+    def advise(self, name: str, advice: int = 1) -> bool:
+        """madvise() the mmap that holds ``name`` (1 = MADV_RANDOM, 2 = MADV_SEQUENTIAL)."""
+        try:
+            import ctypes
+            fi = self.tensors[name][0]
+            mm = self._files[fi][1]
+            arr = np.frombuffer(mm, dtype=np.uint8)
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            return libc.madvise(ctypes.c_void_p(arr.ctypes.data), ctypes.c_size_t(arr.size),
+                                ctypes.c_int(advice)) == 0
+        except Exception:
+            return False
+
     def close(self):
         self._views.clear()
         for _, mm in self._files:

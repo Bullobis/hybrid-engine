@@ -497,15 +497,317 @@ extern "C" void q35moe_gptq4_gemv(const float *x, const int32_t *qw, const int32
      * expert still streams each qweight row exactly once (blocks are disjoint). */
     const int BLK = 128;
     const int nb = (N + BLK - 1) / BLK;
-    for (int t = 0; t < T; ++t) {
-        const float *xt = x + (size_t)t * K;
-        float *yt = y + (size_t)t * N;
+    /* block outer, token inner: one column block of the weights is swept for
+     * all T tokens back to back, so for prefill it stays in L2 between them. */
 #pragma omp parallel for schedule(static) if (nb > 1 && (int64_t)T * K * N >= 1048576)
-        for (int b = 0; b < nb; ++b) {
-            const int o0 = b * BLK;
-            const int o1 = o0 + BLK < N ? o0 + BLK : N;
-            gptq4_gemv_t_range(xt, qw, qz, sc16, yt, K, N, G, o0, o1, zoff);
+    for (int b = 0; b < nb; ++b) {
+        const int o0 = b * BLK;
+        const int o1 = o0 + BLK < N ? o0 + BLK : N;
+        for (int t = 0; t < T; ++t)
+            gptq4_gemv_t_range(x + (size_t)t * K, qw, qz, sc16, y + (size_t)t * N,
+                               K, N, G, o0, o1, zoff);
+    }
+}
+
+/* ------------------------------------------------------------------ GPTQ int4 with int8 activations (Q4 x Q8) */
+/* Same maths as q35moe_gptq4_gemv, but first quantise each activation row to
+ * int8 with one scale per quantization group (Q8_0-style, block = G):
+ *     x[k] ~= ax[g] * xq[k],   xq[k] in [-127, 127]
+ *     y[t,o] += sc[g,o] * ax[g] * ( sum_{k in g} xq[k]*q[k,o] - z[g,o] * sumxq[g] )
+ * The integer dot product maps directly onto AVX-512 VNNI (vpdpbusd) or AVX2
+ * vpmaddubsw+vpmaddwd: one packed AutoGPTQ int32 holds eight nibbles q0..q7 of
+ * ONE output column, so (v & 0x0F0F0F0F) carries the unsigned bytes
+ * q0,q2,q4,q6 and ((v>>4) & 0x0F0F0F0F) the bytes q1,q3,q5,q7.  The matching
+ * quantised activations are the signed bytes x0,x2,x4,x6 / x1,x3,x5,x7
+ * broadcast as one 32-bit lane.  Weights are read from the original layout. */
+static void quantize_act_q8(const float *x, int8_t *xq, float *ax, float *sumxq, int K, int G) {
+    const int ng = K / G;
+    for (int g = 0; g < ng; ++g) {
+        const float *xg = x + (size_t)g * G;
+        float am = 0.0f;
+        for (int k = 0; k < G; ++k) {
+            const float a = fabsf(xg[k]);
+            if (a > am) am = a;
         }
+        const float s = am > 0.0f ? am / 127.0f : 0.0f;
+        const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+        ax[g] = s;
+        int8_t *q = xq + (size_t)g * G;
+        int isum = 0;
+        for (int k = 0; k < G; ++k) {
+            int v = (int)lrintf(xg[k] * inv);
+            if (v > 127) v = 127; else if (v < -127) v = -127;
+            q[k] = (int8_t)v;
+            isum += v;
+        }
+        sumxq[g] = (float)isum;
+    }
+}
+
+static void gptq4_gemv_q8_range_generic(const int8_t *xq, const float *ax, const float *sumxq,
+                                        const int32_t *qw, const int32_t *qz, const uint16_t *sc16,
+                                        float *y, int T, int K, int N, int G, int o0, int o1, int zoff) {
+    const int ng = K / G;
+    const int rpg = G / 8;
+    const int W = o1 - o0;
+    for (int t = 0; t < T; ++t) {
+        const int8_t *xqt = xq + (size_t)t * K;
+        const float *axt = ax + (size_t)t * ng;
+        const float *sqt = sumxq + (size_t)t * ng;
+        float *yt = y + (size_t)t * N + o0;
+        for (int n = 0; n < W; ++n) {
+            float acc = 0.0f;
+            const int col = o0 + n;
+            for (int g = 0; g < ng; ++g) {
+                int is = 0;
+                for (int r = 0; r < rpg; ++r) {
+                    const uint32_t v = (uint32_t)qw[((size_t)g * rpg + r) * N + col];
+                    const int8_t *xr = xqt + (size_t)g * G + (size_t)r * 8;
+                    for (int j = 0; j < 8; ++j)
+                        is += (int)((v >> (4 * j)) & 0xF) * (int)xr[j];
+                }
+                const float sc = fp16_to_f32(sc16[(size_t)g * N + col]);
+                const int z = (int)((((uint32_t)qz[(size_t)g * (N / 8) + col / 8] >> (4 * (col % 8))) & 0xF) + zoff);
+                acc += sc * axt[g] * ((float)is - (float)z * sqt[g]);
+            }
+            yt[n] = acc;
+        }
+    }
+}
+
+#if Q35MOE_AVX2
+static void gptq4_gemv_q8_range(const int8_t *xq, const float *ax, const float *sumxq,
+                                const int32_t *qw, const int32_t *qz, const uint16_t *sc16,
+                                float *y, int T, int K, int N, int G, int o0, int o1, int zoff) {
+    const int ng = K / G;
+    const int rpg = G / 8;
+    const int W = o1 - o0;
+#if Q35MOE_AVX512 && defined(__AVX512VNNI__)
+    for (int t = 0; t < T; ++t)
+        for (int o = 0; o < W; ++o) y[(size_t)t * N + o0 + o] = 0.0f;
+    const __m512i m0f = _mm512_set1_epi32(0x0F0F0F0F);
+    const int TB = 4;
+    for (int o = 0; o < W; o += 32) {
+        const int col = o0 + o;
+        const int32_t *qwc = qw + col;
+        for (int t0 = 0; t0 < T; t0 += TB) {
+            const int tb = (T - t0) < TB ? (T - t0) : TB;
+            for (int g = 0; g < ng; ++g) {
+                __m512i a0[TB], a1[TB];
+                for (int tt = 0; tt < tb; ++tt) {
+                    a0[tt] = _mm512_setzero_si512();
+                    a1[tt] = _mm512_setzero_si512();
+                }
+                const int32_t *qwg = qwc + (size_t)g * rpg * N;
+                for (int r = 0; r < rpg; ++r) {
+                    const int32_t *row = qwg + (size_t)r * N;
+                    const __m512i v0 = _mm512_loadu_si512((const __m512i *)row);
+                    const __m512i v1 = _mm512_loadu_si512((const __m512i *)(row + 16));
+                    const __m512i l0 = _mm512_and_si512(v0, m0f);
+                    const __m512i h0 = _mm512_and_si512(_mm512_srli_epi32(v0, 4), m0f);
+                    const __m512i l1 = _mm512_and_si512(v1, m0f);
+                    const __m512i h1 = _mm512_and_si512(_mm512_srli_epi32(v1, 4), m0f);
+                    for (int tt = 0; tt < tb; ++tt) {
+                        const int8_t *xr = xq + (size_t)(t0 + tt) * K + (size_t)g * G + (size_t)r * 8;
+                        const uint32_t e = (uint32_t)(uint8_t)xr[0] | ((uint32_t)(uint8_t)xr[2] << 8) |
+                                           ((uint32_t)(uint8_t)xr[4] << 16) | ((uint32_t)(uint8_t)xr[6] << 24);
+                        const uint32_t od = (uint32_t)(uint8_t)xr[1] | ((uint32_t)(uint8_t)xr[3] << 8) |
+                                            ((uint32_t)(uint8_t)xr[5] << 16) | ((uint32_t)(uint8_t)xr[7] << 24);
+                        const __m512i xe = _mm512_set1_epi32((int)e);
+                        const __m512i xo = _mm512_set1_epi32((int)od);
+                        a0[tt] = _mm512_dpbusd_epi32(a0[tt], l0, xe);
+                        a0[tt] = _mm512_dpbusd_epi32(a0[tt], h0, xo);
+                        a1[tt] = _mm512_dpbusd_epi32(a1[tt], l1, xe);
+                        a1[tt] = _mm512_dpbusd_epi32(a1[tt], h1, xo);
+                    }
+                }
+                const uint16_t *scg = sc16 + (size_t)g * N + col;
+                const int32_t *qzg = qz + (size_t)g * (N / 8) + (size_t)col / 8;
+                for (int c = 0; c < 32; c += 16) {
+                    const __m512 s = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(scg + c)));
+                    const uint32_t w0 = (uint32_t)qzg[c / 8], w1 = (uint32_t)qzg[c / 8 + 1];
+                    float zf[16];
+                    for (int j = 0; j < 8; ++j) {
+                        zf[j] = (float)(((w0 >> (4 * j)) & 0xF) + zoff);
+                        zf[8 + j] = (float)(((w1 >> (4 * j)) & 0xF) + zoff);
+                    }
+                    const __m512 zv = _mm512_loadu_ps(zf);
+                    for (int tt = 0; tt < tb; ++tt) {
+                        const float sx = sumxq[(size_t)(t0 + tt) * ng + g];
+                        const float axv = ax[(size_t)(t0 + tt) * ng + g];
+                        const __m512 ac = c == 0 ? _mm512_cvtepi32_ps(a0[tt]) : _mm512_cvtepi32_ps(a1[tt]);
+                        const __m512 v = _mm512_mul_ps(
+                            _mm512_mul_ps(s, _mm512_sub_ps(ac, _mm512_mul_ps(zv, _mm512_set1_ps(sx)))),
+                            _mm512_set1_ps(axv));
+                        float *yp = y + (size_t)(t0 + tt) * N + col + c;
+                        _mm512_storeu_ps(yp, _mm512_add_ps(_mm512_loadu_ps(yp), v));
+                    }
+                }
+            }
+        }
+    }
+#elif Q35MOE_AVX512
+    /* AVX-512 without VNNI: vpmaddubsw + vpmaddwd gives the same integer sums
+     * (pair sums are at most 2*15*127 = 3810, far below int16 saturation). */
+    for (int t = 0; t < T; ++t)
+        for (int o = 0; o < W; ++o) y[(size_t)t * N + o0 + o] = 0.0f;
+    const __m512i m0f = _mm512_set1_epi32(0x0F0F0F0F);
+    const __m512i one16 = _mm512_set1_epi16(1);
+    const int TB = 4;
+    for (int o = 0; o < W; o += 32) {
+        const int col = o0 + o;
+        const int32_t *qwc = qw + col;
+        for (int t0 = 0; t0 < T; t0 += TB) {
+            const int tb = (T - t0) < TB ? (T - t0) : TB;
+            for (int g = 0; g < ng; ++g) {
+                __m512i a0[TB], a1[TB];
+                for (int tt = 0; tt < tb; ++tt) {
+                    a0[tt] = _mm512_setzero_si512();
+                    a1[tt] = _mm512_setzero_si512();
+                }
+                const int32_t *qwg = qwc + (size_t)g * rpg * N;
+                for (int r = 0; r < rpg; ++r) {
+                    const int32_t *row = qwg + (size_t)r * N;
+                    const __m512i v0 = _mm512_loadu_si512((const __m512i *)row);
+                    const __m512i v1 = _mm512_loadu_si512((const __m512i *)(row + 16));
+                    const __m512i l0 = _mm512_and_si512(v0, m0f);
+                    const __m512i h0 = _mm512_and_si512(_mm512_srli_epi32(v0, 4), m0f);
+                    const __m512i l1 = _mm512_and_si512(v1, m0f);
+                    const __m512i h1 = _mm512_and_si512(_mm512_srli_epi32(v1, 4), m0f);
+                    for (int tt = 0; tt < tb; ++tt) {
+                        const int8_t *xr = xq + (size_t)(t0 + tt) * K + (size_t)g * G + (size_t)r * 8;
+                        const uint32_t e = (uint32_t)(uint8_t)xr[0] | ((uint32_t)(uint8_t)xr[2] << 8) |
+                                           ((uint32_t)(uint8_t)xr[4] << 16) | ((uint32_t)(uint8_t)xr[6] << 24);
+                        const uint32_t od = (uint32_t)(uint8_t)xr[1] | ((uint32_t)(uint8_t)xr[3] << 8) |
+                                            ((uint32_t)(uint8_t)xr[5] << 16) | ((uint32_t)(uint8_t)xr[7] << 24);
+                        const __m512i xe = _mm512_set1_epi32((int)e);
+                        const __m512i xo = _mm512_set1_epi32((int)od);
+                        a0[tt] = _mm512_add_epi32(a0[tt], _mm512_madd_epi16(_mm512_maddubs_epi16(l0, xe), one16));
+                        a0[tt] = _mm512_add_epi32(a0[tt], _mm512_madd_epi16(_mm512_maddubs_epi16(h0, xo), one16));
+                        a1[tt] = _mm512_add_epi32(a1[tt], _mm512_madd_epi16(_mm512_maddubs_epi16(l1, xe), one16));
+                        a1[tt] = _mm512_add_epi32(a1[tt], _mm512_madd_epi16(_mm512_maddubs_epi16(h1, xo), one16));
+                    }
+                }
+                const uint16_t *scg = sc16 + (size_t)g * N + col;
+                const int32_t *qzg = qz + (size_t)g * (N / 8) + (size_t)col / 8;
+                for (int c = 0; c < 32; c += 16) {
+                    const __m512 s = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(scg + c)));
+                    const uint32_t w0 = (uint32_t)qzg[c / 8], w1 = (uint32_t)qzg[c / 8 + 1];
+                    float zf[16];
+                    for (int j = 0; j < 8; ++j) {
+                        zf[j] = (float)(((w0 >> (4 * j)) & 0xF) + zoff);
+                        zf[8 + j] = (float)(((w1 >> (4 * j)) & 0xF) + zoff);
+                    }
+                    const __m512 zv = _mm512_loadu_ps(zf);
+                    for (int tt = 0; tt < tb; ++tt) {
+                        const float sx = sumxq[(size_t)(t0 + tt) * ng + g];
+                        const float axv = ax[(size_t)(t0 + tt) * ng + g];
+                        const __m512 ac = c == 0 ? _mm512_cvtepi32_ps(a0[tt]) : _mm512_cvtepi32_ps(a1[tt]);
+                        const __m512 v = _mm512_mul_ps(
+                            _mm512_mul_ps(s, _mm512_sub_ps(ac, _mm512_mul_ps(zv, _mm512_set1_ps(sx)))),
+                            _mm512_set1_ps(axv));
+                        float *yp = y + (size_t)(t0 + tt) * N + col + c;
+                        _mm512_storeu_ps(yp, _mm512_add_ps(_mm512_loadu_ps(yp), v));
+                    }
+                }
+            }
+        }
+    }
+#else  /* AVX2: vpmaddubsw + vpmaddwd */
+    for (int t = 0; t < T; ++t)
+        for (int o = 0; o < W; ++o) y[(size_t)t * N + o0 + o] = 0.0f;
+    const __m256i m0f = _mm256_set1_epi32(0x0F0F0F0F);
+    const __m256i one16 = _mm256_set1_epi16(1);
+    const int TB = 2;
+    for (int o = 0; o < W; o += 32) {
+        const int col = o0 + o;
+        const int32_t *qwc = qw + col;
+        for (int t0 = 0; t0 < T; t0 += TB) {
+            const int tb = (T - t0) < TB ? (T - t0) : TB;
+            for (int g = 0; g < ng; ++g) {
+                __m256i a0[TB], a1[TB], a2[TB], a3[TB];
+                for (int tt = 0; tt < tb; ++tt) {
+                    a0[tt] = _mm256_setzero_si256(); a1[tt] = _mm256_setzero_si256();
+                    a2[tt] = _mm256_setzero_si256(); a3[tt] = _mm256_setzero_si256();
+                }
+                const int32_t *qwg = qwc + (size_t)g * rpg * N;
+                for (int r = 0; r < rpg; ++r) {
+                    const int32_t *row = qwg + (size_t)r * N;
+                    const __m256i v0 = _mm256_loadu_si256((const __m256i *)row);
+                    const __m256i v1 = _mm256_loadu_si256((const __m256i *)(row + 8));
+                    const __m256i v2 = _mm256_loadu_si256((const __m256i *)(row + 16));
+                    const __m256i v3 = _mm256_loadu_si256((const __m256i *)(row + 24));
+                    const __m256i l0 = _mm256_and_si256(v0, m0f), h0 = _mm256_and_si256(_mm256_srli_epi32(v0, 4), m0f);
+                    const __m256i l1 = _mm256_and_si256(v1, m0f), h1 = _mm256_and_si256(_mm256_srli_epi32(v1, 4), m0f);
+                    const __m256i l2 = _mm256_and_si256(v2, m0f), h2 = _mm256_and_si256(_mm256_srli_epi32(v2, 4), m0f);
+                    const __m256i l3 = _mm256_and_si256(v3, m0f), h3 = _mm256_and_si256(_mm256_srli_epi32(v3, 4), m0f);
+                    for (int tt = 0; tt < tb; ++tt) {
+                        const int8_t *xr = xq + (size_t)(t0 + tt) * K + (size_t)g * G + (size_t)r * 8;
+                        const uint32_t e = (uint32_t)(uint8_t)xr[0] | ((uint32_t)(uint8_t)xr[2] << 8) |
+                                           ((uint32_t)(uint8_t)xr[4] << 16) | ((uint32_t)(uint8_t)xr[6] << 24);
+                        const uint32_t od = (uint32_t)(uint8_t)xr[1] | ((uint32_t)(uint8_t)xr[3] << 8) |
+                                            ((uint32_t)(uint8_t)xr[5] << 16) | ((uint32_t)(uint8_t)xr[7] << 24);
+                        const __m256i xe = _mm256_set1_epi32((int)e);
+                        const __m256i xo = _mm256_set1_epi32((int)od);
+#define Q35MOE_Q8_AVX2(acc, l, h) do { \
+                            (acc) = _mm256_add_epi32((acc), _mm256_madd_epi16(_mm256_maddubs_epi16((l), xe), one16)); \
+                            (acc) = _mm256_add_epi32((acc), _mm256_madd_epi16(_mm256_maddubs_epi16((h), xo), one16)); \
+                        } while (0)
+                        Q35MOE_Q8_AVX2(a0[tt], l0, h0); Q35MOE_Q8_AVX2(a1[tt], l1, h1);
+                        Q35MOE_Q8_AVX2(a2[tt], l2, h2); Q35MOE_Q8_AVX2(a3[tt], l3, h3);
+#undef Q35MOE_Q8_AVX2
+                    }
+                }
+                const uint16_t *scg = sc16 + (size_t)g * N + col;
+                const int32_t *qzg = qz + (size_t)g * (N / 8) + (size_t)col / 8;
+                for (int c = 0; c < 32; c += 8) {
+                    const __m256 s = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(scg + c)));
+                    const uint32_t w0 = (uint32_t)qzg[c / 8];
+                    float zf[8];
+                    for (int j = 0; j < 8; ++j) zf[j] = (float)(((w0 >> (4 * j)) & 0xF) + zoff);
+                    const __m256 zv = _mm256_loadu_ps(zf);
+                    for (int tt = 0; tt < tb; ++tt) {
+                        const float sx = sumxq[(size_t)(t0 + tt) * ng + g];
+                        const float axv = ax[(size_t)(t0 + tt) * ng + g];
+                        const __m256i ai = c == 0 ? a0[tt] : (c == 8 ? a1[tt] : (c == 16 ? a2[tt] : a3[tt]));
+                        const __m256 ac = _mm256_cvtepi32_ps(ai);
+                        const __m256 v = _mm256_mul_ps(
+                            _mm256_mul_ps(s, _mm256_sub_ps(ac, _mm256_mul_ps(zv, _mm256_set1_ps(sx)))),
+                            _mm256_set1_ps(axv));
+                        float *yp = y + (size_t)(t0 + tt) * N + col + c;
+                        _mm256_storeu_ps(yp, _mm256_add_ps(_mm256_loadu_ps(yp), v));
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+#endif
+
+extern "C" void q35moe_gptq4_gemv_q8(const float *x, const int32_t *qw, const int32_t *qz,
+                                     const uint16_t *sc16, float *y,
+                                     int T, int K, int N, int G, int zoff) {
+    const int ng = K / G;
+    std::vector<int8_t> xq((size_t)T * K);
+    std::vector<float> ax((size_t)T * ng), sumxq((size_t)T * ng);
+    for (int t = 0; t < T; ++t)
+        quantize_act_q8(x + (size_t)t * K, xq.data() + (size_t)t * K,
+                        ax.data() + (size_t)t * ng, sumxq.data() + (size_t)t * ng, K, G);
+    const int BLK = 128;
+    const int nb = (N + BLK - 1) / BLK;
+#pragma omp parallel for schedule(static) if (nb > 1 && (int64_t)T * K * N >= 1048576)
+    for (int b = 0; b < nb; ++b) {
+        const int o0 = b * BLK;
+        const int o1 = o0 + BLK < N ? o0 + BLK : N;
+#if Q35MOE_AVX2
+        if (((o1 - o0) & 31) == 0 && (o0 & 31) == 0)
+            gptq4_gemv_q8_range(xq.data(), ax.data(), sumxq.data(), qw, qz, sc16, y,
+                                T, K, N, G, o0, o1, zoff);
+        else
+#endif
+            gptq4_gemv_q8_range_generic(xq.data(), ax.data(), sumxq.data(), qw, qz, sc16, y,
+                                        T, K, N, G, o0, o1, zoff);
     }
 }
 

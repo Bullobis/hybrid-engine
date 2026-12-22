@@ -82,6 +82,9 @@ def load():
             lib.q35moe_prefetch_clear.restype = None
         lib.q35moe_bf16_gemv.argtypes = [vp, vp, vp, ci, ci, ci]
         lib.q35moe_gptq4_gemv.argtypes = [vp, vp, vp, vp, vp, ci, ci, ci, ci, ci]
+        if hasattr(lib, "q35moe_gptq4_gemv_q8"):
+            lib.q35moe_gptq4_gemv_q8.argtypes = [vp, vp, vp, vp, vp, ci, ci, ci, ci, ci]
+            lib.q35moe_gptq4_gemv_q8.restype = None
         lib.q35moe_int8_gemv.argtypes = [vp, vp, vp, vp, ci, ci, ci]
         lib.q35moe_delta_scan.argtypes = [vp] * 7 + [ci] * 5
         lib.q35moe_silu_mul.argtypes = [vp, vp, ci]
@@ -158,6 +161,9 @@ class Kernels:
         self._prefetch_range = (self.lib.q35moe_prefetch_range
                                 if self.lib is not None and hasattr(self.lib, "q35moe_prefetch_range")
                                 else None)
+        self._q8_gemv = (self.lib.q35moe_gptq4_gemv_q8
+                         if self.lib is not None and hasattr(self.lib, "q35moe_gptq4_gemv_q8")
+                         else None)
 
     PREFETCH_MIN_BYTES = 64 * 1024
 
@@ -212,8 +218,11 @@ class Kernels:
         return y
 
     # -- y[T,N] = x[T,K] @ dequant(qw)^T  (AutoGPTQ int4, group G, symmetric)
-    def gptq4_gemv(self, x, qw, qz, sc, K, N, G, y=None, zoff=0):
-        x = np.ascontiguousarray(x, dtype=np.float32)
+    # act8=True quantises the activation to int8 per group and runs an integer
+    # dot product (AVX-512 VNNI / AVX2 maddubs) -- faster, slightly lossy.
+    def gptq4_gemv(self, x, qw, qz, sc, K, N, G, y=None, zoff=0, act8=False):
+        if not (isinstance(x, np.ndarray) and x.dtype == np.float32 and x.flags.c_contiguous):
+            x = np.ascontiguousarray(x, dtype=np.float32)
         T = x.shape[0]
         if y is None:
             y = np.empty((T, N), dtype=np.float32)
@@ -221,8 +230,9 @@ class Kernels:
             assert qw.dtype == np.int32 and qw.flags.c_contiguous
             assert qz.dtype == np.int32 and qz.flags.c_contiguous
             assert sc.dtype == np.float16 and sc.flags.c_contiguous
-            self.lib.q35moe_gptq4_gemv(x.ctypes.data, qw.ctypes.data, qz.ctypes.data,
-                                       sc.ctypes.data, y.ctypes.data, T, K, N, G, int(zoff))
+            fn = self._q8_gemv if (act8 and self._q8_gemv is not None) else self.lib.q35moe_gptq4_gemv
+            fn(x.ctypes.data, qw.ctypes.data, qz.ctypes.data,
+               sc.ctypes.data, y.ctypes.data, T, K, N, G, int(zoff))
         else:
             _np_gptq4_gemv(x, qw, qz, sc, y, K, N, G, int(zoff))
         return y

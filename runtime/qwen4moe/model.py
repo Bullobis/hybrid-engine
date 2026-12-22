@@ -104,7 +104,7 @@ class MRoPE:
 class Qwen4MoeModel:
     def __init__(self, model_dir: str, threads: int | None = None, backend: str = "auto",
                  max_pos: int = 4096, verbose: bool = False, packed: str = "auto",
-                 prefetch: bool = True):
+                 prefetch: bool = True, act8: bool = False):
         self.model_dir = os.fspath(model_dir)
         with open(os.path.join(self.model_dir, "config.json")) as f:
             self.config = json.load(f)
@@ -191,13 +191,14 @@ class Qwen4MoeModel:
         self._ple_setup()
         self.max_pos = int(max_pos)
         self.prefetch = bool(prefetch)
+        self.act8 = bool(act8) and self.lib._q8_gemv is not None
         self._init_state()
         if verbose:
             pk = "none" if self.packed is None else f"q{self.packed_manifest['bits']} x{len(self.packed_manifest['weights'])}"
             print(f"[qwen4moe] {len(self.ck.tensors)} tensors, backend={self.backend} avx512={self.lib.avx512} "
                   f"avx2={self.lib.avx2} layers={self.n_layer} experts={self.n_expert}x{self.topk} hc={self.hc} "
                   f"ple_layer={self.ple_layer} packed_dense={pk} gptq_zoff={self.gptq_zoff} "
-                  f"prefetch={self.prefetch and self.lib._prefetch_range is not None}")
+                  f"prefetch={self.prefetch and self.lib._prefetch_range is not None} act8={self.act8}")
 
     # ------------------------------------------------------------------ layout checks
     def _verify_expert_layout(self):
@@ -257,6 +258,10 @@ class Qwen4MoeModel:
         names = [k for k in self.ck.tensors if k.startswith(p + "ngram_embedding.shard_")]
         names.sort(key=lambda s: int(s.rsplit("shard_", 1)[1].split(".")[0]))
         if names:
+            # 8 KB rows picked at random from a 41 GB table: disable kernel read-ahead
+            # (MADV_RANDOM) so a fault only reads the 2 pages actually needed
+            for n in names:
+                self.ck.advise(n, 1)
             self.ple_shards = [self.ck.get(n) for n in names]
         else:
             self.ple_shards = [self.ck.get(p + "ngram_embedding.weight")]
@@ -319,7 +324,8 @@ class Qwen4MoeModel:
                     return self.lib.int8_gemv(x, pk.get(name + ".qweight"), pk.get(name + ".scales"))
                 qw = pk.get(name + ".qweight")
                 return self.lib.gptq4_gemv(x, qw, pk.get(name + ".qzeros"), pk.get(name + ".scales"),
-                                           qw.shape[0] * 8, qw.shape[1], int(pm.get("group", 128)))
+                                           qw.shape[0] * 8, qw.shape[1], int(pm.get("group", 128)),
+                                           act8=self.act8)
         w = self.ck.get(name)
         if w.dtype != np.uint16:
             raise TypeError(f"{name}: expected bf16 weight, found {self.ck.info(name)}")
@@ -559,7 +565,7 @@ class Qwen4MoeModel:
         N = qw.shape[1]
         return self.lib.gptq4_gemv(x, qw, self.ck.get(prefix + "qzeros"),
                                    self.ck.get(prefix + "scales"), K, N, self.gptq_group,
-                                   zoff=self.gptq_zoff)
+                                   zoff=self.gptq_zoff, act8=self.act8)
 
     def _prefetch_experts(self, p, idx):
         """Start async read-ahead (background worker thread, page by page) of every routed expert's weights.
@@ -599,17 +605,40 @@ class Qwen4MoeModel:
         sh = self._lin(self.lib.silu_mul(sg, su), p + "shared_expert.down_proj.weight")
         sw = sigmoid(self._lin(x, p + "shared_expert_gate.weight"))
         out = np.ascontiguousarray(sh * sw, dtype=np.float32)
-        for t in range(T):
-            xt = np.ascontiguousarray(x[t:t + 1], dtype=np.float32)
+        if T == 1:
+            xt = x
             for kk in range(self.topk):
-                e = int(idx[t, kk])
-                w = np.float32(vals[t, kk])
+                e = int(idx[0, kk])
+                w = np.float32(vals[0, kk])
                 ep = p + f"experts.{e}."
                 gt = self._expert_gemv(xt, ep + "gate_proj.")
                 ut = self._expert_gemv(xt, ep + "up_proj.")
-                h = self.lib.silu_mul(np.ascontiguousarray(gt[0]), np.ascontiguousarray(ut[0]))
+                h = self.lib.silu_mul(gt[0], ut[0])
                 d = self._expert_gemv(h[None, :], ep + "down_proj.")
-                out[t] += w * d[0]
+                out[0] += w * d[0]
+        else:
+            # group by expert: one GEMV call per expert for all tokens routed to it
+            # (weights are read once per expert per call and reused across tokens)
+            flat_e = idx.reshape(-1)
+            flat_v = vals.reshape(-1)
+            order = np.argsort(flat_e, kind="stable")
+            se = flat_e[order]
+            bounds = np.flatnonzero(np.diff(se)) + 1
+            starts = np.concatenate(([0], bounds))
+            ends = np.concatenate((bounds, [se.size]))
+            for a, b in zip(starts.tolist(), ends.tolist()):
+                e = int(se[a])
+                sel = order[a:b]
+                ts = sel // self.topk
+                ws = flat_v[sel].astype(np.float32)
+                xs = np.ascontiguousarray(x[ts], dtype=np.float32)
+                ep = p + f"experts.{e}."
+                gt = self._expert_gemv(xs, ep + "gate_proj.")
+                ut = self._expert_gemv(xs, ep + "up_proj.")
+                h = self.lib.silu_mul(gt, ut)
+                d = self._expert_gemv(h, ep + "down_proj.")
+                for r in range(ts.size):
+                    out[ts[r]] += ws[r] * d[r]
         if trace is not None:
             trace.append((i, idx, vals))
         return out

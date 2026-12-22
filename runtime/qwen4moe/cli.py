@@ -40,7 +40,7 @@ def _rss_mb():
 class Qwen4MoeChat:
     def __init__(self, model_dir: str, backend: str = "auto", threads: int = 2,
                  max_pos: int = 4096, verbose: bool = False, packed: str = "auto",
-                 prefetch: bool = True):
+                 prefetch: bool = True, act8: bool = False):
         from tokenizers import Tokenizer
         self.model_dir = model_dir
         tok_dir = os.path.join(model_dir, "tokenizer-compat")
@@ -51,7 +51,8 @@ class Qwen4MoeChat:
         tpl = os.path.join(tok_dir, "chat_template.jinja")
         self.template = tpl if os.path.exists(tpl) else os.path.join(model_dir, "chat_template.jinja")
         self.m = Qwen4MoeModel(model_dir, threads=threads, backend=backend,
-                               max_pos=max_pos, verbose=verbose, packed=packed, prefetch=prefetch)
+                               max_pos=max_pos, verbose=verbose, packed=packed, prefetch=prefetch,
+                               act8=act8)
         eos = self.m.config.get("eos_token_id", 248044)
         self.eos = set(STOP_DEFAULT)
         self.eos.update(eos if isinstance(eos, list) else [eos])
@@ -139,6 +140,8 @@ def main(argv=None) -> int:
                     help="use dense weights packed by runtime.qwen4moe.pack when present")
     ap.add_argument("--no-prefetch", dest="prefetch", action="store_false",
                     help="disable the mmap read-ahead of routed experts")
+    ap.add_argument("--act8", action="store_true",
+                    help="int8-quantise activations for packed int4 GEMVs (AVX-VNNI / AVX2 maddubs)")
     ap.add_argument("--raw", action="store_true", help="no chat template")
     ap.add_argument("--report", action="store_true", help="print memory / speed report")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -146,7 +149,7 @@ def main(argv=None) -> int:
 
     t0 = time.perf_counter()
     chat = Qwen4MoeChat(args.model_dir, args.backend, args.threads, args.max_pos, args.verbose,
-                        packed=args.packed, prefetch=args.prefetch)
+                        packed=args.packed, prefetch=args.prefetch, act8=args.act8)
     load_s = time.perf_counter() - t0
     if args.backend == "cpp" and chat.m.backend != "cpp":
         raise SystemExit("--backend cpp requested but the C++ kernels are unavailable")
