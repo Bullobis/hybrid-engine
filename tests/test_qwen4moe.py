@@ -205,3 +205,141 @@ print("ok", d)
                          text=True, timeout=240)
     assert out.returncode == 0, out.stdout + out.stderr
     assert out.stdout.strip().startswith("ok")
+
+
+# --------------------------------------------------------------------------- v1.9.0 additions
+TINY_MTP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "qwen4_tiny_mtp")
+
+
+def test_gptq4_q8_kernel_close_to_f32():
+    """int8-quantised activations (AVX-512 VNNI / AVX2 maddubs) stay within int8 noise."""
+    from runtime.q35moe.kernels import Kernels, _gptq4_dequant
+    from runtime.q35moe.pack import quant_q4
+    k = Kernels(threads=2)
+    rng = np.random.default_rng(3)
+    for (N, K, G, T) in [(32, 64, 16, 1), (512, 512, 32, 1), (512, 512, 32, 5), (96, 256, 32, 4)]:
+        w = ((rng.standard_normal((N, K), dtype=np.float32) * 0.05).view(np.uint32) >> 16).astype(np.uint16)
+        qw, qz, sc, _, _ = quant_q4(w, G=G)
+        W = _gptq4_dequant(qw, qz, sc, K, N, G, zoff=1)
+        x = rng.standard_normal((T, K), dtype=np.float32)
+        ref = x @ W
+        y16 = k.gptq4_gemv(x, qw, qz, sc, K, N, G, zoff=1, act8=False)
+        y8 = k.gptq4_gemv(x, qw, qz, sc, K, N, G, zoff=1, act8=True)
+        assert np.abs(y16 - ref).max() < 1e-4 * (np.abs(ref).max() + 1)
+        assert np.abs(y8 - ref).max() < 0.02 * (np.abs(ref).max() + 1)
+        assert np.abs(y8 - y16).max() < 0.02 * (np.abs(ref).max() + 1)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "cpp"])
+def test_act8_tiny_and_grouped_moe(backend):
+    """act8 keeps the tiny logits within int8 noise; the expert-grouped T>1 MoE
+    path agrees with the T=1 sequential path."""
+    from runtime.qwen4moe.model import Qwen4MoeModel
+    ids, full, _, _ = _refs()
+    m0 = Qwen4MoeModel(TINY, backend=backend, max_pos=64, packed="none", prefetch=False)
+    m1 = Qwen4MoeModel(TINY, backend=backend, max_pos=64, packed="none", prefetch=False, act8=True)
+    if backend == "cpp":
+        assert m1.act8 == (m1.lib._q8_gemv is not None)
+    l0, l1 = m0.logits(m0.forward(ids[:1])), m1.logits(m1.forward(ids[:1]))
+    rel = float(np.abs(l0 - l1).max() / (np.abs(l0).max() + 1e-9))
+    assert rel < 0.02, rel
+    # grouped MoE: T>1 call == per-token calls (state-independent check on layer 0)
+    x = np.random.default_rng(0).standard_normal((5, m0.hidden)).astype(np.float32)
+    out = m0._mlp(x, 0)
+    ref = np.concatenate([m0._mlp(x[t:t + 1], 0) for t in range(5)], axis=0)
+    assert np.abs(out - ref).max() < 1e-5
+
+
+@pytest.mark.parametrize("backend", ["numpy", "cpp"])
+def test_snapshot_restore(backend):
+    """restore_snap(k) after a speculative batch equals a clean run of the first k tokens."""
+    from runtime.qwen4moe.model import Qwen4MoeModel
+    ids, _, _, _ = _refs()
+    m = Qwen4MoeModel(TINY, backend=backend, max_pos=64, packed="none", prefetch=False)
+    for k in (1, 2, 3):
+        m.reset()
+        m.forward(ids[:3])
+        m.forward(ids[3:3 + k])
+        m.forward(ids[3 + k:7])
+        o_ref = m.forward(ids[7:8])
+        l_ref = m.logits(o_ref)
+        m.reset()
+        m.forward(ids[:3])
+        bad = np.asarray([100, 101, 102, 103], dtype=np.int64)
+        batch = np.concatenate([ids[3:3 + k], bad[k:4]])
+        m.forward(batch, snap=True)
+        m.restore_snap(k)
+        assert m.pos == 3 + k
+        m.forward(ids[3 + k:7])                      # overwrites the stale KV rows
+        o = m.forward(ids[7:8])
+        l = m.logits(o)
+        assert np.abs(o - o_ref).max() < 1e-5
+        assert np.abs(l - l_ref).max() < 1e-5
+
+
+@pytest.mark.parametrize("backend", ["numpy", "cpp"])
+def test_mtp_spec_matches_greedy(backend):
+    """Greedy speculative decoding with the MTP draft layer reproduces the
+    non-speculative greedy sequence exactly (draft rows, rollback, sync)."""
+    from runtime.qwen4moe.model import Qwen4MoeModel
+    from runtime.qwen4moe.mtp import Qwen4MoeMTP, generate_spec
+    assert os.path.exists(os.path.join(TINY_MTP, "mtp.safetensors"))
+    m = Qwen4MoeModel(TINY_MTP, backend=backend, max_pos=96, packed="none", prefetch=False)
+    mtp = Qwen4MoeMTP(m)
+    rng = np.random.default_rng(11)
+
+    def greedy(ids, n):
+        m.reset()
+        h = m.forward(ids)
+        out = []
+        for _ in range(n):
+            t = int(m.logits(h[-1:])[-1].argmax())
+            out.append(t)
+            h = m.forward(np.asarray([t], dtype=np.int64), last_only=True)
+        return out
+
+    for P, n in [(1, 5), (6, 7), (23, 8)]:      # P=23 exercises QSA selection in the draft layer
+        ids = rng.integers(0, 128, size=P).astype(np.int64)
+        ref = greedy(ids, n)
+        for d in (1, 2, 3, 4):
+            m.reset()
+            mtp.reset()
+            toks, st = generate_spec(m, mtp, ids, n, drafts=d)
+            assert toks[:n] == ref[:n], (P, d, toks, ref)
+            assert st["cycles"] >= 1 and st["drafted"] == st["cycles"] * d
+
+
+def test_mtp_draft_layer_batch_equals_sequential():
+    from runtime.qwen4moe.model import Qwen4MoeModel
+    from runtime.qwen4moe.mtp import Qwen4MoeMTP
+    m = Qwen4MoeModel(TINY_MTP, backend="cpp", max_pos=96, packed="none", prefetch=False)
+    mtp = Qwen4MoeMTP(m)
+    rng = np.random.default_rng(3)
+    ids = rng.integers(0, 128, size=20).astype(np.int64)
+    m.reset()
+    m.forward(ids)
+    mh = np.concatenate([m.last_hidden, m.last_hidden[-1:]], axis=0).astype(np.float32)
+    mtp.reset()
+    seq_s, seq_c = [], []
+    for q in range(12):
+        s, c = mtp.step(ids[q + 1:q + 2], mh[q:q + 1], q)
+        seq_s.append(s)
+        seq_c.append(c)
+    for chunks in ([6, 6], [1, 2, 9]):
+        mtp.reset()
+        pos, outs_s, outs_c = 0, [], []
+        for n in chunks:
+            s, c = mtp.step(ids[pos + 1:pos + 1 + n], mh[pos:pos + n], pos)
+            outs_s.append(s)
+            outs_c.append(c)
+            pos += n
+        assert np.abs(np.concatenate(outs_s) - np.concatenate(seq_s)).max() < 1e-5
+        assert np.abs(np.concatenate(outs_c) - np.concatenate(seq_c)).max() < 1e-5
+    # speculative rollback of the draft layer state
+    mtp.reset()
+    mtp.step(ids[1:5], mh[0:4], 0)
+    snap = mtp.snapshot()
+    a = mtp.step(ids[5:8], mh[4:7], 4)
+    mtp.restore(snap)
+    b = mtp.step(ids[5:8], mh[4:7], 4)
+    assert np.abs(a[0] - b[0]).max() == 0.0 and np.abs(a[1] - b[1]).max() == 0.0

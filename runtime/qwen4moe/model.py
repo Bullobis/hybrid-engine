@@ -215,12 +215,13 @@ class Qwen4MoeModel:
         if qw.shape[1] != self.hidden or qw.shape[0] * 8 != self.inter:
             raise ValueError(f"unexpected expert down_proj qweight shape {qw.shape}")
 
-    def _detect_expert_zoff(self) -> int:
+    def _detect_expert_zoff(self, p=None) -> int:
         """GPTQ checkpoints disagree on the zero-point convention: official Qwen files
         store the zero point directly (0x88888888 -> 8), while gptqmodel / AutoGPTQ
         files store zero-1 (0x77777777 -> 7).  Pick the offset in {0, 1} that makes
         the dequantised weights of a sample expert zero-mean."""
-        p = f"{_LANG}layers.0.mlp.experts.0.gate_proj."
+        if p is None:
+            p = f"{_LANG}layers.0.mlp.experts.0.gate_proj."
         qw = self.ck.get(p + "qweight")
         qz = self.ck.get(p + "qzeros")
         sc = self.ck.get(p + "scales").astype(np.float32)
@@ -413,24 +414,27 @@ class Qwen4MoeModel:
         return gvf + silu(out)
 
     # ------------------------------------------------------------------ DeltaNet
-    def _conv1d(self, qkv, i, p):
+    def _conv1d(self, qkv, i, p, snap=None):
         w = self._small_f32(p + "conv1d.weight").reshape(-1, self.conv_k)
         T = qkv.shape[0]
         buf = np.concatenate([self.conv_state[i], qkv], axis=0)
+        if snap is not None:
+            for t in range(T):
+                snap[t]["conv"][i] = buf[t + 1:t + self.conv_k].copy()
         out = buf[0:T] * w[:, 0]
         for j in range(1, self.conv_k):
             out = out + buf[j:j + T] * w[:, j]
         self.conv_state[i] = buf[-(self.conv_k - 1):].copy()
         return silu(out)
 
-    def _linear_attn(self, x, i):
+    def _linear_attn(self, x, i, snap=None):
         p = f"{_LANG}layers.{i}.linear_attn."
         T = x.shape[0]
         qkv = self._lin(x, p + "in_proj_qkv.weight")
         z = self._lin(x, p + "in_proj_z.weight")
         b = self._lin(x, p + "in_proj_b.weight")
         a = self._lin(x, p + "in_proj_a.weight")
-        qkv = self._conv1d(qkv, i, p)
+        qkv = self._conv1d(qkv, i, p, snap=snap)
         kd = self.k_dim * self.n_k
         q = qkv[:, :kd].reshape(T, self.n_k, self.k_dim)
         k = qkv[:, kd:2 * kd].reshape(T, self.n_k, self.k_dim)
@@ -441,7 +445,14 @@ class Qwen4MoeModel:
         q = np.ascontiguousarray(l2norm(q) / np.float32(math.sqrt(self.k_dim)), dtype=np.float32)
         k = np.ascontiguousarray(l2norm(k), dtype=np.float32)
         v = np.ascontiguousarray(v, dtype=np.float32)
-        out = self.lib.delta_scan(q, k, v, g, beta, self.rec_state[i])
+        if snap is None:
+            out = self.lib.delta_scan(q, k, v, g, beta, self.rec_state[i])
+        else:
+            out = np.empty((T, self.n_v, self.v_dim), dtype=np.float32)
+            for t in range(T):
+                self.lib.delta_scan(q[t:t + 1], k[t:t + 1], v[t:t + 1], g[t:t + 1],
+                                    beta[t:t + 1], self.rec_state[i], out[t:t + 1])
+                snap[t]["rec"][i] = self.rec_state[i].copy()
         out = rms_norm(out.reshape(T, self.n_v, self.v_dim), self._small_f32(p + "norm.weight"),
                        self.eps, zero_centered=False)
         zz = z.reshape(T, self.n_v, self.v_dim).astype(np.float32)
@@ -450,66 +461,85 @@ class Qwen4MoeModel:
         return self._lin(out.reshape(T, self.n_v * self.v_dim).astype(np.float32), p + "out_proj.weight")
 
     # ------------------------------------------------------------------ QSA indexer
-    def _qsa_update(self, i, x, cos, sin):
-        """Advance the compressed-key state of layer i and return the selection
-        mask (T, L) bool, or None when every causal key is selectable (the
-        common short-context case: complete groups <= budget/ratio)."""
-        p = f"{_LANG}layers.{i}.self_attn.indexer."
-        T = x.shape[0]
-        qk = self._lin(x, p + "index_qk_proj.weight")
-        qraw = qk[:, :self.idx_heads * self.idx_dim].reshape(T, self.idx_heads, self.idx_dim)
-        kraw = qk[:, self.idx_heads * self.idx_dim:].reshape(T, self.idx_dim)
+    def _qsa_step(self, i, qk_row, cos, sin, p_abs, prefix=None, st=None):
+        """Advance the compressed-key state of layer i by one position (its
+        absolute position is ``p_abs``) and return the selection mask row
+        (length p_abs+1) or None when every causal key is selectable."""
+        if st is None:
+            st = self
+        if prefix is None:
+            prefix = f"{_LANG}layers.{i}."
+        p = prefix + "self_attn.indexer."
+        qraw = qk_row[:self.idx_heads * self.idx_dim].reshape(1, self.idx_heads, self.idx_dim)
+        kraw = qk_row[self.idx_heads * self.idx_dim:].reshape(1, self.idx_dim)
         q = self._rms(qraw, p + "q_layernorm.weight")
         rd = self.rope.dim
         q = np.concatenate([q[..., :rd] * cos[:, None, :] + _rotate_half(q[..., :rd]) * sin[:, None, :],
                             q[..., rd:]], axis=-1).astype(np.float32)
-
-        # accumulate raw indexer keys and their (cos, sin) into 4-token groups
         cs = np.concatenate([cos, sin], axis=-1).astype(np.float32)
-        tail = np.concatenate([self.qsa_tail[i], kraw.astype(np.float32)], axis=0)
-        tcs = np.concatenate([self.qsa_tail_cs[i], cs], axis=0)
+        tail = np.concatenate([st.qsa_tail[i], kraw.astype(np.float32)], axis=0)
+        tcs = np.concatenate([st.qsa_tail_cs[i], cs], axis=0)
         r = self.idx_ratio
         nmade = tail.shape[0] // r
         if nmade:
-            for g in range(nmade):
-                blk = tail[g * r:(g + 1) * r]
-                cm = self._rms(blk.mean(axis=0), p + "k_layernorm.weight")
-                c0, s0 = tcs[g * r, :rd], tcs[g * r, rd:]
-                cm = np.concatenate([cm[:rd] * c0 + _rotate_half(cm[:rd]) * s0, cm[rd:]])
-                self.qsa_k[i][self.qsa_n[i]] = cm.astype(np.float32)
-                self.qsa_n[i] += 1
-            tail = tail[nmade * r:]
-            tcs = tcs[nmade * r:]
-        self.qsa_tail[i] = tail
-        self.qsa_tail_cs[i] = tcs
+            blk = tail[:r]                                  # T == 1, so at most one group completes
+            cm = self._rms(blk.mean(axis=0), p + "k_layernorm.weight")
+            c0, s0 = tcs[0, :rd], tcs[0, rd:]
+            cm = np.concatenate([cm[:rd] * c0 + _rotate_half(cm[:rd]) * s0, cm[rd:]])
+            st.qsa_k[i][st.qsa_n[i]] = cm.astype(np.float32)
+            st.qsa_n[i] += 1
+            tail = tail[r:]
+            tcs = tcs[r:]
+        st.qsa_tail[i] = tail
+        st.qsa_tail_cs[i] = tcs
 
-        p0 = self.pos
-        last_p = p0 + T - 1
-        bg = self.idx_budget // self.idx_ratio
-        if (last_p + 1) // r <= bg:
+        bg = self.idx_budget // r
+        if (p_abs + 1) // r <= bg:
             return None                                    # all causal tokens are selectable
-        G = self.qsa_n[i]
-        K = self.qsa_k[i][:G]
+        G = st.qsa_n[i]
+        K = st.qsa_k[i][:G]
         sc = np.maximum(np.einsum("thd,gd->thg", q, K), 0.0).sum(axis=1) / np.float32(math.sqrt(self.idx_dim))
+        cg = (p_abs + 1) // r
+        row = sc[0, :cg]
+        sel = np.argpartition(-row, max(bg - 1, 0))[:bg]
+        m = np.zeros(p_abs + 1, dtype=bool)
+        cols = (sel[:, None] * r + np.arange(r)[None, :]).ravel()
+        m[cols] = True
+        start = cg * r
+        if start <= p_abs:
+            m[start:p_abs + 1] = True
+        return m
+
+    def _qsa_update(self, i, x, cos, sin, p0=None, prefix=None, st=None, snap=None):
+        """Advance the compressed-key state of layer i over T tokens and return
+        the selection mask (T, L) bool, or None when every causal key is
+        selectable (the common short-context case: complete groups <= budget/ratio)."""
+        if st is None:
+            st = self
+        if prefix is None:
+            prefix = f"{_LANG}layers.{i}."
+        T = x.shape[0]
+        qk = self._lin(x, prefix + "self_attn.indexer.index_qk_proj.weight")
+        if p0 is None:
+            p0 = self.pos
+        masks = []
+        for t in range(T):
+            masks.append(self._qsa_step(i, qk[t], cos[t:t + 1], sin[t:t + 1], p0 + t, prefix, st))
+            if snap is not None:
+                snap[t]["qsa"][i] = (st.qsa_n[i], st.qsa_tail[i].copy(), st.qsa_tail_cs[i].copy())
+        if all(m is None for m in masks):
+            return None
         L = p0 + T
         mask = np.zeros((T, L), dtype=bool)
-        for t in range(T):
-            p_abs = p0 + t
-            cg = (p_abs + 1) // r
-            if cg <= bg:
-                mask[t, :p_abs + 1] = True
-                continue
-            row = sc[t, :cg]
-            sel = np.argpartition(-row, bg - 1)[:bg]
-            cols = (sel[:, None] * r + np.arange(r)[None, :]).ravel()
-            mask[t, cols] = True
-            start = cg * r
-            if start <= p_abs:
-                mask[t, start:p_abs + 1] = True
+        for t, m in enumerate(masks):
+            if m is None:
+                mask[t, :p0 + t + 1] = True
+            else:
+                mask[t, :m.shape[0]] = m
         return mask
 
     # ------------------------------------------------------------------ full attention
-    def _attn(self, x, i, cos, sin):
+    def _attn(self, x, i, cos, sin, snap=None):
         p = f"{_LANG}layers.{i}.self_attn."
         T = x.shape[0]
         H, KV, D = self.n_head, self.n_kv, self.head_dim
@@ -530,7 +560,7 @@ class Qwen4MoeModel:
         kc, vc = self.kv_cache[i]
         kc[p0:L] = k
         vc[p0:L] = v
-        mask = self._qsa_update(i, x, cos, sin)
+        mask = self._qsa_update(i, x, cos, sin, snap=snap)
         if mask is not None and not mask.any(axis=1).all():
             raise RuntimeError("empty QSA selection")         # option 0..p is always selectable
         rep = H // KV
@@ -559,13 +589,13 @@ class Qwen4MoeModel:
         return self._lin(out, p + "o_proj.weight")
 
     # ------------------------------------------------------------------ MoE
-    def _expert_gemv(self, x, prefix):
+    def _expert_gemv(self, x, prefix, zoff=None):
         qw = self.ck.get(prefix + "qweight")
         K = qw.shape[0] * 8
         N = qw.shape[1]
         return self.lib.gptq4_gemv(x, qw, self.ck.get(prefix + "qzeros"),
                                    self.ck.get(prefix + "scales"), K, N, self.gptq_group,
-                                   zoff=self.gptq_zoff, act8=self.act8)
+                                   zoff=self.gptq_zoff if zoff is None else zoff, act8=self.act8)
 
     def _prefetch_experts(self, p, idx):
         """Start async read-ahead (background worker thread, page by page) of every routed expert's weights.
@@ -585,8 +615,9 @@ class Qwen4MoeModel:
                     if name in self.ck:
                         self.lib.prefetch(self.ck.get(name))
 
-    def _mlp(self, x, i, trace=None):
-        p = f"{_LANG}layers.{i}.mlp."
+    def _mlp(self, x, i, trace=None, p=None, zoff=None):
+        if p is None:
+            p = f"{_LANG}layers.{i}.mlp."
         T = x.shape[0]
         # router: softmax -> top-k (-> renormalise).  Done first so the expert
         # read-ahead can start before the shared expert / expert GEMVs run.
@@ -611,10 +642,10 @@ class Qwen4MoeModel:
                 e = int(idx[0, kk])
                 w = np.float32(vals[0, kk])
                 ep = p + f"experts.{e}."
-                gt = self._expert_gemv(xt, ep + "gate_proj.")
-                ut = self._expert_gemv(xt, ep + "up_proj.")
+                gt = self._expert_gemv(xt, ep + "gate_proj.", zoff)
+                ut = self._expert_gemv(xt, ep + "up_proj.", zoff)
                 h = self.lib.silu_mul(gt[0], ut[0])
-                d = self._expert_gemv(h[None, :], ep + "down_proj.")
+                d = self._expert_gemv(h[None, :], ep + "down_proj.", zoff)
                 out[0] += w * d[0]
         else:
             # group by expert: one GEMV call per expert for all tokens routed to it
@@ -633,10 +664,10 @@ class Qwen4MoeModel:
                 ws = flat_v[sel].astype(np.float32)
                 xs = np.ascontiguousarray(x[ts], dtype=np.float32)
                 ep = p + f"experts.{e}."
-                gt = self._expert_gemv(xs, ep + "gate_proj.")
-                ut = self._expert_gemv(xs, ep + "up_proj.")
+                gt = self._expert_gemv(xs, ep + "gate_proj.", zoff)
+                ut = self._expert_gemv(xs, ep + "up_proj.", zoff)
                 h = self.lib.silu_mul(gt, ut)
-                d = self._expert_gemv(h, ep + "down_proj.")
+                d = self._expert_gemv(h, ep + "down_proj.", zoff)
                 for r in range(ts.size):
                     out[ts[r]] += ws[r] * d[r]
         if trace is not None:
@@ -648,35 +679,73 @@ class Qwen4MoeModel:
         E = self.ck.get(_LANG + "embed_tokens.weight")
         return bf16_to_f32(E[np.asarray(ids, dtype=np.int64)])
 
-    def forward(self, ids, last_only: bool = False, trace: list | None = None):
+    def forward(self, ids, last_only: bool = False, trace: list | None = None,
+                snap: bool = False):
+        """Run T tokens.  With ``snap=True`` a per-token state snapshot is kept
+        (see ``restore_snap``) so a speculative batch can be rolled back to any
+        prefix length without recomputing it."""
         ids = np.asarray(ids, dtype=np.int64)
         T = len(ids)
         if self.pos + T > self.max_pos:
             raise ValueError(f"position {self.pos + T} exceeds max_pos {self.max_pos}")
         p0 = self.pos
+        snaps = None
+        if snap:
+            snaps = [dict(rec={}, conv={}, qsa={}, ple_conv=None, ple_ctx=None) for _ in range(T)]
         cos, sin = self.rope.cos_sin(np.arange(p0, p0 + T))
         x = self.embed(ids)
         x = np.tile(x, (1, self.hc))
         for i in range(self.n_layer):
             if i == self.ple_layer:
-                x = x + self._ple(x, ids)
+                if snaps is None:
+                    x = x + self._ple(x, ids)
+                else:
+                    for t in range(T):
+                        x[t:t + 1] = x[t:t + 1] + self._ple(x[t:t + 1], ids[t:t + 1])
+                        snaps[t]["ple_conv"] = self.ple_conv_state.copy()
+                        snaps[t]["ple_ctx"] = self.ple_ctx.copy()
             pre = f"{_LANG}layers.{i}."
             mixed, hyper_in, inj = self._gated_residual(x, pre + "attn_hyper_connection.")
             if self.layer_types[i] == "linear_attention":
-                y = self._linear_attn(mixed, i)
+                y = self._linear_attn(mixed, i, snap=snaps)
             else:
-                y = self._attn(mixed, i, cos, sin)
+                y = self._attn(mixed, i, cos, sin, snap=snaps)
             x = hyper_in + (y[:, None, :] * inj[:, :, None]).reshape(T, self.hc * self.hidden)
             mixed, hyper_in, inj = self._gated_residual(x, pre + "mlp_hyper_connection.")
             y = self._mlp(mixed, i, trace=None if trace is None else trace)
             x = hyper_in + (y[:, None, :] * inj[:, :, None]).reshape(T, self.hc * self.hidden)
             if trace is not None:
                 trace.append(("layer", i, x.copy()))
+        self.last_hidden = x                      # multi-stream state before the final mixer
         x = self._gated_residual(x, _LANG + "hyper_connection_mixer.", use_combine=False)
         self.pos += T
+        if snap:
+            self._snaps = snaps
+            self._snap_pos0 = p0
         if trace is not None:
             trace.append(("final", x.copy()))
         return x[-1:] if last_only else x
+
+    def restore_snap(self, k: int):
+        """Roll the recurrent state back to just after the k-th token of the
+        last ``forward(..., snap=True)`` call (1 <= k <= T).  KV cache rows
+        beyond the restored position are stale and are overwritten by the next
+        forward, which never reads past ``self.pos``."""
+        if not (1 <= k <= len(self._snaps)):
+            raise ValueError(f"snap index {k} out of range 1..{len(self._snaps)}")
+        st = self._snaps[k - 1]
+        self.pos = self._snap_pos0 + k
+        for i, a in st["rec"].items():
+            self.rec_state[i] = a.copy()
+        for i, a in st["conv"].items():
+            self.conv_state[i] = a.copy()
+        for i, (n, tail, tcs) in st["qsa"].items():
+            self.qsa_n[i] = n
+            self.qsa_tail[i] = tail.copy()
+            self.qsa_tail_cs[i] = tcs.copy()
+        if st["ple_conv"] is not None:
+            self.ple_conv_state = st["ple_conv"].copy()
+            self.ple_ctx = st["ple_ctx"].copy()
 
     def logits(self, h):
         return self._lin(h, "lm_head.weight")

@@ -40,7 +40,7 @@
 | QSA indexer | `index_qk_proj` 2048→640 = (4 q head + 1 k head) × 128；q 过 zero-centred `q_layernorm`；每 4 个 token 的 raw k 取均值 → `k_layernorm` → 用该组首 token 的 cos/sin 做 partial RoPE 存为压缩 key；`scores = Σ_h relu(q_h·k_g) / √128`；`indexer_budget=2048` → 组预算 512；完整组 ≤ 512 时等价全因果（不建 mask），否则在完整组里 top-512 并展开为原 token + 追加 tail 内 token |
 | MoE | 256 专家 top-8，`moe_intermediate=512`，router `gate.weight` bf16（未量化）softmax→top-8→重归一（`norm_topk_prob` 默认 true）；shared expert（intermediate 512）+ `sigmoid(shared_expert_gate(x))`；`hidden_act=silu` |
 | 量化 | GPTQ int4，group 32，sym，`desc_act=false`（gptqmodel 7.14.0 生成），**只量化 routed experts**；`qweight (K/8, N) I32`、`qzeros (K/32, N/8) I32`、`scales (K/32, N) F16`、`g_idx I32`。**qzeros 存的是 zero−1（0x77777777 → 7）**，见 §3 |
-| 其它 | `mtp.*`（MTP 层）与 `model.visual.*`（视觉塔，pipeline 标为 image-text-to-text）本运行时未实现，只做文本路径 |
+| 其它 | `mtp.*`（MTP 层）自 v1.9.0 起作为 opt-in 投机解码（`runtime/qwen4moe/mtp.py`，`--mtp D`，默认关；本 4 GB VM 上实测慢于无投机，见 CHANGELOG-v1.9.0.md）；`model.visual.*`（视觉塔）本运行时未实现，只做文本路径 |
 
 ## 2. 代码
 

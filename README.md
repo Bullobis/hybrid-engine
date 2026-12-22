@@ -6,6 +6,14 @@
 
 > 这是调度/驻留策略原型，**不是** GPU kernel 实现，也不是三个上游引擎的 fork。上游 Rust/C++ 引擎需要 CUDA/Metal/Vulkan 与真实 NVMe 设备；本仓库把决定成败的那一层——「预取命中率 vs 投机读放大」——抽出来做成可测量、可复现的东西。
 
+> **v1.9.0 加了 Q4×Q8 激活量化内核、多 token 权重复用、MoE 按专家分组、MTP 投机解码。**
+> 新增 AVX-512 VNNI / AVX2 的 int8 激活 GEMV（`--act8`，默认关；相对 f32 参考误差 ≤0.7%，tiny logits 相对差 3e-5）；
+> Q4 GEMV 循环重排为“权重块在外、token 在内”，MoE 在 T>1 时按专家分组一次 GEMV 处理全部命中 token；
+> PLE 分片 `madvise(MADV_RANDOM)`；实现 Qwen4 的 MTP draft 层与逐 token 状态快照/回滚（`--mtp D`，默认关）——
+> 它在 tiny 夹具与真实权重上投机输出与无投机贪心逐字一致，但在本 2 核 / 4 GB / 限速盘 VM 上实测比无投机慢
+> （plain 2.37 s/tok，D=2 7.35 s/tok：验证 batch 触碰约 1.4 GB 未缓存专家页）。测试 40 passed, 2 skipped。
+> 见 [CHANGELOG-v1.9.0.md](CHANGELOG-v1.9.0.md)。
+
 > **v1.8.0 给内核加了手写 AVX2+FMA 路径、32 列寄存器驻留的 Q4 GEMV 快路径，以及 MoE 专家后台预读。**
 > 没有 AVX-512 的普通 x86（Haswell 及之后，含 12–14 代 Intel、Zen1–Zen3）现在走手写 AVX2+FMA 内核而不是
 > 编译器自动向量化回退：专家矩阵 GEMV 单线程 3.49 → **6.67 GB/s**，2 线程达 **11.9 GB/s**，与 AVX-512 构建同档；
