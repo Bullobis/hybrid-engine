@@ -6,6 +6,16 @@
 
 > 这是调度/驻留策略原型，**不是** GPU kernel 实现，也不是三个上游引擎的 fork。上游 Rust/C++ 引擎需要 CUDA/Metal/Vulkan 与真实 NVMe 设备；本仓库把决定成败的那一层——「预取命中率 vs 投机读放大」——抽出来做成可测量、可复现的东西。
 
+> **v1.10.0 增强兼容性：ARM64 NEON 内核、跨平台按需构建、权重布局/格式自适应、35B 引擎接入 OpenAI 接口。**
+> 内核新增 NEON 后端（bf16 / int8 / gptq4 / delta_scan），在 x86 上用 zig 交叉编译 + qemu-aarch64 对拍
+> numpy 参考与标量版全部一致（未测真机 ARM 性能）；构建器不再写死 `g++ -march=native -fopenmp`，而是按
+> `$HBE_CXX → g++ → clang++ → c++`（Windows 含 `clang-cl/cl`）探测，并依次尝试 带/不带 OpenMP 与
+> `-march=native` 的标志组合，线程数改由库内导出函数 `q35moe_set_threads` 设置，`.so/.dylib/.dll` 按平台取名；
+> 加载器自动探测张量名前缀（`model.language_model.` / `model.` / 其他），支持 bf16 未量化专家与 f32/f16 稠密
+> 权重回退；`runtime.serve` 新增 `--engine qwen4moe` / `q35moe`，通过 `MoEAdapter` 提供 OpenAI 兼容
+> `/v1/chat/completions`（含 SSE 流式）。x86 标量构建经 harness 对拍验证。测试 55 passed, 2 skipped。
+> 兼容性矩阵（含未实测项）见 [COMPAT.md](COMPAT.md)，细节见 [CHANGELOG-v1.10.0.md](CHANGELOG-v1.10.0.md)。
+
 > **v1.9.0 加了 Q4×Q8 激活量化内核、多 token 权重复用、MoE 按专家分组、MTP 投机解码。**
 > 新增 AVX-512 VNNI / AVX2 的 int8 激活 GEMV（`--act8`，默认关；相对 f32 参考误差 ≤0.7%，tiny logits 相对差 3e-5）；
 > Q4 GEMV 循环重排为“权重块在外、token 在内”，MoE 在 T>1 时按专家分组一次 GEMV 处理全部命中 token；

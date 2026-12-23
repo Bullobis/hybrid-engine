@@ -169,6 +169,28 @@ def test_build_with_non_gcc_driver(tmp_path, monkeypatch):
     assert lib.q35moe_has_avx512() in (0, 1)
 
 
+def test_kernel_harness_x86_scalar(tmp_path):
+    """x86 build compiled without AVX2/FMA takes the scalar path and still matches numpy."""
+    gxx = shutil.which("g++")
+    if not gxx:
+        pytest.skip("g++ not available")
+    from tests import kernel_ref
+    harness = os.path.join(ROOT, "tests", "csrc", "kernels_harness.cpp")
+    b = str(tmp_path / "h_scalar")
+    r = subprocess.run([gxx, "-O3", "-mno-avx", "-mno-avx2", "-mno-fma", "-std=c++17", "-pthread",
+                        harness, SRC, "-o", b], capture_output=True, text=True, timeout=240)
+    assert r.returncode == 0, r.stderr[-800:]
+    B = kernel_ref.make_inputs()
+    kernel_ref.write_blobs(str(tmp_path / "in.bin"), B)
+    r = subprocess.run([b, str(tmp_path / "in.bin"), str(tmp_path / "out.bin")], capture_output=True, timeout=120)
+    assert r.returncode == 0, r.stderr[-500:]
+    out = kernel_ref.read_blobs(str(tmp_path / "out.bin"))
+    info = np.frombuffer(out["info"], dtype=np.int32)
+    assert info[0] == 0 and info[1] == 0 and info[2] == 0, info
+    for name, err, tol in kernel_ref.check(B, out):
+        assert err < tol, (name, err, tol)
+
+
 def test_kernel_harness_native(tmp_path):
     """The same harness used for the ARM cross-check runs natively (AVX path)."""
     gxx = shutil.which("g++")
