@@ -22,23 +22,69 @@
 #include <condition_variable>
 #include <thread>
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
-#if defined(__AVX512F__)
+/* Portable export macro: MinGW/MSVC need an explicit dllexport, ELF/Mach-O
+ * builds export every non-static symbol by default. */
+#if defined(_WIN32)
+#define Q35MOE_API __declspec(dllexport)
+#else
+#define Q35MOE_API
+#endif
+
+/* Instruction-set back-ends.  Exactly one of the three vector paths is
+ * compiled when the compiler defines the matching macros, otherwise the plain
+ * scalar loops below are used (they are still auto-vectorised by the compiler
+ * on any other target: ARMv7, RISC-V, PowerPC, ...). */
+#if defined(__AVX512F__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
 #define Q35MOE_AVX512 1
 #define Q35MOE_AVX2 1
-#elif defined(__AVX2__) && defined(__FMA__)
+#define Q35MOE_NEON 0
+#elif defined(__AVX2__) && defined(__FMA__) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__))
 #include <immintrin.h>
 #define Q35MOE_AVX512 0
 #define Q35MOE_AVX2 1
+#define Q35MOE_NEON 0
+#elif (defined(__aarch64__) || defined(_M_ARM64) || defined(__ARM_NEON)) && !defined(Q35MOE_NO_NEON)
+#include <arm_neon.h>
+#define Q35MOE_AVX512 0
+#define Q35MOE_AVX2 0
+#define Q35MOE_NEON 1
 #else
 #define Q35MOE_AVX512 0
 #define Q35MOE_AVX2 0
+#define Q35MOE_NEON 0
 #endif
 
-extern "C" int q35moe_has_avx512(void) { return Q35MOE_AVX512; }
-extern "C" int q35moe_has_avx2(void) { return Q35MOE_AVX2; }
+Q35MOE_API extern "C" int q35moe_has_avx512(void) { return Q35MOE_AVX512; }
+Q35MOE_API extern "C" int q35moe_has_avx2(void) { return Q35MOE_AVX2; }
+Q35MOE_API extern "C" int q35moe_has_neon(void) { return Q35MOE_NEON; }
+
+/* Set the thread count used by the OpenMP loops below (no-op in builds without
+ * OpenMP).  Exported as a C function so the Python side never has to guess the
+ * name or location of libgomp / libomp / vcomp on the host platform. */
+Q35MOE_API extern "C" void q35moe_set_threads(int n) {
+#if defined(_OPENMP)
+    if (n > 0) omp_set_num_threads(n);
+#else
+    (void)n;
+#endif
+}
+Q35MOE_API extern "C" int q35moe_get_threads(void) {
+#if defined(_OPENMP)
+    return omp_get_max_threads();
+#else
+    return 1;
+#endif
+}
 
 /* Asynchronous read-ahead of weight ranges (normally inside a read-only file mmap).
  * MADV_WILLNEED turned out to block for the whole range on this kernel (measured
@@ -89,7 +135,7 @@ void pf_worker() {
 }
 }  // namespace
 
-extern "C" void q35moe_prefetch_range(const void *ptr, size_t len) {
+Q35MOE_API extern "C" void q35moe_prefetch_range(const void *ptr, size_t len) {
     if (!ptr || !len) return;
     PfState &S = pf_state();
     const uintptr_t ps = 4096;
@@ -107,7 +153,7 @@ extern "C" void q35moe_prefetch_range(const void *ptr, size_t len) {
 /* Drop everything that is still queued (the range currently being touched is
  * finished first).  Called at the start of each layer so a slow disk can never
  * build up a backlog of stale ranges from earlier layers / tokens. */
-extern "C" void q35moe_prefetch_clear(void) {
+Q35MOE_API extern "C" void q35moe_prefetch_clear(void) {
     PfState &S = pf_state();
     std::lock_guard<std::mutex> lk(S.mu);
     S.q.clear();
@@ -115,7 +161,7 @@ extern "C" void q35moe_prefetch_clear(void) {
 
 /* Block until every queued prefetch range has been touched (used before the
  * underlying mappings are closed and by tests). */
-extern "C" void q35moe_prefetch_flush(void) {
+Q35MOE_API extern "C" void q35moe_prefetch_flush(void) {
     PfState &S = pf_state();
     std::unique_lock<std::mutex> lk(S.mu);
     if (!S.started) return;
@@ -140,7 +186,7 @@ static inline float bf16_to_f32(uint16_t u) {
 }
 
 /* y[t, n] = sum_k x[t, k] * bf16_to_f32(w[n, k]);  w is (N, K) row-major. */
-extern "C" void q35moe_bf16_gemv(const float *x, const uint16_t *w, float *y,
+Q35MOE_API extern "C" void q35moe_bf16_gemv(const float *x, const uint16_t *w, float *y,
                                  int T, int K, int N) {
 #pragma omp parallel for schedule(static) if ((int64_t)T * N >= 4096)
     for (int n = 0; n < N; ++n) {
@@ -167,6 +213,17 @@ extern "C" void q35moe_bf16_gemv(const float *x, const uint16_t *w, float *y,
                 acc = _mm256_fmadd_ps(f, _mm256_loadu_ps(xr + k), acc);
             }
             s = q35moe_hsum256(acc);
+#elif Q35MOE_NEON
+            /* bf16 -> f32 is a 16-bit left shift, then two FMA chains (4 lanes each). */
+            float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+            for (; k + 8 <= K; k += 8) {
+                uint16x8_t h = vld1q_u16(wr + k);
+                uint32x4_t lo = vshlq_n_u32(vmovl_u16(vget_low_u16(h)), 16);
+                uint32x4_t hi = vshlq_n_u32(vmovl_u16(vget_high_u16(h)), 16);
+                acc0 = vfmaq_f32(acc0, vreinterpretq_f32_u32(lo), vld1q_f32(xr + k));
+                acc1 = vfmaq_f32(acc1, vreinterpretq_f32_u32(hi), vld1q_f32(xr + k + 4));
+            }
+            s = vaddvq_f32(vaddq_f32(acc0, acc1));
 #endif
             for (; k < K; ++k) s += bf16_to_f32(wr[k]) * xr[k];
             y[(size_t)t * N + n] = s;
@@ -321,6 +378,55 @@ static void gptq4_gemv_t_range_generic(const float *x, const int32_t *qw, const 
                 _mm256_storeu_ps(acc.data() + o, a);
             }
 #undef Q35MOE_Q4_FMA256
+#elif Q35MOE_NEON
+            /* 16 output columns per step, four 4-lane accumulator chains.  Same
+             * nibble decode as the x86 paths: a packed int32 holds 8 nibbles of
+             * one output column; (v >> 4j) & 0xF is the unsigned integer q. */
+            {
+                const uint32x4_t m15v = vdupq_n_u32(0xFu);
+                const float32x4_t xv0 = vdupq_n_f32(xr[0]), xv1 = vdupq_n_f32(xr[1]);
+                const float32x4_t xv2 = vdupq_n_f32(xr[2]), xv3 = vdupq_n_f32(xr[3]);
+                const float32x4_t xv4 = vdupq_n_f32(xr[4]), xv5 = vdupq_n_f32(xr[5]);
+                const float32x4_t xv6 = vdupq_n_f32(xr[6]), xv7 = vdupq_n_f32(xr[7]);
+#define Q35MOE_Q4_FMAQ0(a, v, j) do { \
+                    (a) = vfmaq_f32((a), vcvtq_f32_u32(vandq_u32((v), m15v)), xv##j); \
+                } while (0)
+#define Q35MOE_Q4_FMAQ(a, v, j, sh) do { \
+                    (a) = vfmaq_f32((a), vcvtq_f32_u32(vandq_u32(vshrq_n_u32((v), sh), m15v)), xv##j); \
+                } while (0)
+                for (; o + 16 <= W; o += 16) {
+                    uint32x4_t v0 = vld1q_u32((const uint32_t *)(row + o));
+                    uint32x4_t v1 = vld1q_u32((const uint32_t *)(row + o + 4));
+                    uint32x4_t v2 = vld1q_u32((const uint32_t *)(row + o + 8));
+                    uint32x4_t v3 = vld1q_u32((const uint32_t *)(row + o + 12));
+                    float32x4_t a0 = vld1q_f32(acc.data() + o);
+                    float32x4_t a1 = vld1q_f32(acc.data() + o + 4);
+                    float32x4_t a2 = vld1q_f32(acc.data() + o + 8);
+                    float32x4_t a3 = vld1q_f32(acc.data() + o + 12);
+                    Q35MOE_Q4_FMAQ0(a0, v0, 0);  Q35MOE_Q4_FMAQ0(a1, v1, 0);
+                    Q35MOE_Q4_FMAQ0(a2, v2, 0);  Q35MOE_Q4_FMAQ0(a3, v3, 0);
+                    Q35MOE_Q4_FMAQ(a0, v0, 1, 4);  Q35MOE_Q4_FMAQ(a1, v1, 1, 4);
+                    Q35MOE_Q4_FMAQ(a2, v2, 1, 4);  Q35MOE_Q4_FMAQ(a3, v3, 1, 4);
+                    Q35MOE_Q4_FMAQ(a0, v0, 2, 8);  Q35MOE_Q4_FMAQ(a1, v1, 2, 8);
+                    Q35MOE_Q4_FMAQ(a2, v2, 2, 8);  Q35MOE_Q4_FMAQ(a3, v3, 2, 8);
+                    Q35MOE_Q4_FMAQ(a0, v0, 3, 12); Q35MOE_Q4_FMAQ(a1, v1, 3, 12);
+                    Q35MOE_Q4_FMAQ(a2, v2, 3, 12); Q35MOE_Q4_FMAQ(a3, v3, 3, 12);
+                    Q35MOE_Q4_FMAQ(a0, v0, 4, 16); Q35MOE_Q4_FMAQ(a1, v1, 4, 16);
+                    Q35MOE_Q4_FMAQ(a2, v2, 4, 16); Q35MOE_Q4_FMAQ(a3, v3, 4, 16);
+                    Q35MOE_Q4_FMAQ(a0, v0, 5, 20); Q35MOE_Q4_FMAQ(a1, v1, 5, 20);
+                    Q35MOE_Q4_FMAQ(a2, v2, 5, 20); Q35MOE_Q4_FMAQ(a3, v3, 5, 20);
+                    Q35MOE_Q4_FMAQ(a0, v0, 6, 24); Q35MOE_Q4_FMAQ(a1, v1, 6, 24);
+                    Q35MOE_Q4_FMAQ(a2, v2, 6, 24); Q35MOE_Q4_FMAQ(a3, v3, 6, 24);
+                    Q35MOE_Q4_FMAQ(a0, v0, 7, 28); Q35MOE_Q4_FMAQ(a1, v1, 7, 28);
+                    Q35MOE_Q4_FMAQ(a2, v2, 7, 28); Q35MOE_Q4_FMAQ(a3, v3, 7, 28);
+                    vst1q_f32(acc.data() + o, a0);
+                    vst1q_f32(acc.data() + o + 4, a1);
+                    vst1q_f32(acc.data() + o + 8, a2);
+                    vst1q_f32(acc.data() + o + 12, a3);
+                }
+#undef Q35MOE_Q4_FMAQ
+#undef Q35MOE_Q4_FMAQ0
+            }
 #endif
             for (; o < W; ++o) {
                 uint32_t v = (uint32_t)row[o];
@@ -354,6 +460,18 @@ static void gptq4_gemv_t_range_generic(const float *x, const int32_t *qw, const 
             __m256 a = _mm256_sub_ps(_mm256_loadu_ps(acc.data() + o),
                                      _mm256_mul_ps(_mm256_loadu_ps(zf), _mm256_set1_ps(sumx)));
             _mm256_storeu_ps(y + o0 + o, _mm256_fmadd_ps(s, a, _mm256_loadu_ps(y + o0 + o)));
+        }
+#elif Q35MOE_NEON
+        for (; o + 4 <= W; o += 4) {
+            float32x4_t s = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(scg + o)));
+            float zf[4];
+            for (int j = 0; j < 4; ++j) {
+                const int col = o + j;
+                zf[j] = (float)((((uint32_t)qzg[col / 8] >> (4 * (col % 8))) & 0xF) + zoff);
+            }
+            float32x4_t a = vsubq_f32(vld1q_f32(acc.data() + o),
+                                       vmulq_f32(vld1q_f32(zf), vdupq_n_f32(sumx)));
+            vst1q_f32(y + o0 + o, vfmaq_f32(vld1q_f32(y + o0 + o), s, a));
         }
 #endif
         for (; o < W; ++o) {
@@ -488,7 +606,7 @@ static void gptq4_gemv_t_range(const float *x, const int32_t *qw, const int32_t 
 }
 #endif
 
-extern "C" void q35moe_gptq4_gemv(const float *x, const int32_t *qw, const int32_t *qz,
+Q35MOE_API extern "C" void q35moe_gptq4_gemv(const float *x, const int32_t *qw, const int32_t *qz,
                                   const uint16_t *sc16, float *y,
                                   int T, int K, int N, int G, int zoff) {
     /* zoff: added to every packed zero point.  AutoGPTQ-style checkpoints (e.g.
@@ -785,7 +903,7 @@ static void gptq4_gemv_q8_range(const int8_t *xq, const float *ax, const float *
 }
 #endif
 
-extern "C" void q35moe_gptq4_gemv_q8(const float *x, const int32_t *qw, const int32_t *qz,
+Q35MOE_API extern "C" void q35moe_gptq4_gemv_q8(const float *x, const int32_t *qw, const int32_t *qz,
                                      const uint16_t *sc16, float *y,
                                      int T, int K, int N, int G, int zoff) {
     const int ng = K / G;
@@ -814,7 +932,7 @@ extern "C" void q35moe_gptq4_gemv_q8(const float *x, const int32_t *qw, const in
 /* ------------------------------------------------------------------ int8 dense GEMV */
 /* y[t, n] = scales[n] * sum_k x[t, k] * w_i8[n, k];  w_i8 is (N, K) int8 row-major,
  * scales is (N,) f32 -- per-output-channel symmetric 8-bit. */
-extern "C" void q35moe_int8_gemv(const float *x, const int8_t *w, const float *scales,
+Q35MOE_API extern "C" void q35moe_int8_gemv(const float *x, const int8_t *w, const float *scales,
                                  float *y, int T, int K, int N) {
 #pragma omp parallel for schedule(static) if ((int64_t)T * N >= 4096)
     for (int n = 0; n < N; ++n) {
@@ -839,6 +957,17 @@ extern "C" void q35moe_int8_gemv(const float *x, const int8_t *w, const float *s
                 acc = _mm256_fmadd_ps(f, _mm256_loadu_ps(xr + k), acc);
             }
             s = q35moe_hsum256(acc);
+#elif Q35MOE_NEON
+            float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+            for (; k + 8 <= K; k += 8) {
+                int8x8_t b = vld1_s8(wr + k);
+                int16x8_t w16 = vmovl_s8(b);
+                float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(w16)));
+                float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(w16)));
+                acc0 = vfmaq_f32(acc0, f0, vld1q_f32(xr + k));
+                acc1 = vfmaq_f32(acc1, f1, vld1q_f32(xr + k + 4));
+            }
+            s = vaddvq_f32(vaddq_f32(acc0, acc1));
 #endif
             for (; k < K; ++k) s += (float)wr[k] * xr[k];
             y[(size_t)t * N + n] = s * scales[n];
@@ -850,7 +979,7 @@ extern "C" void q35moe_int8_gemv(const float *x, const int8_t *w, const float *s
 /* q (T,Hk,K) k (T,Hk,K) v (T,Hv,V) g,beta (T,Hv) S (Hv,K,V) f32 in/out, out (T,Hv,V).
  * Head h uses query/key head h*Hk/Hv (torch repeat_interleave semantics). */
 #define Q35MOE_MAXV 256
-extern "C" void q35moe_delta_scan(const float *q_, const float *k_, const float *v_,
+Q35MOE_API extern "C" void q35moe_delta_scan(const float *q_, const float *k_, const float *v_,
                                   const float *g_, const float *beta_,
                                   float *S, float *out_, int T, int Hk, int Hv, int K, int V) {
     if (V > Q35MOE_MAXV) return;
@@ -968,6 +1097,56 @@ extern "C" void q35moe_delta_scan(const float *q_, const float *k_, const float 
                 for (int j = vt0; j < V; ++j) row[j] += kt[i] * delta[j];
             }
         }
+#elif Q35MOE_NEON
+        const int nv = V >> 2;
+        const int vt0 = nv * 4;                /* scalar tail when V is not a multiple of 4 */
+        for (int t = 0; t < T; ++t) {
+            const float gval = expf(g_[t * Hv + h]);
+            const float32x4_t gv = vdupq_n_f32(gval);
+            const float *kt = k_ + ((size_t)t * Hk + hk) * K;
+            const float *qt = q_ + ((size_t)t * Hk + hk) * K;
+            const float *vt = v_ + ((size_t)t * Hv + h) * V;
+            const float bt = beta_[t * Hv + h];
+            float qk = 0.0f;
+            for (int j = 0; j < V; ++j) { kv[j] = 0.0f; oq[j] = 0.0f; }
+            for (int i = 0; i < K; ++i) {
+                const float32x4_t kk = vdupq_n_f32(kt[i]);
+                const float32x4_t qq = vdupq_n_f32(qt[i]);
+                qk += kt[i] * qt[i];
+                float *row = Sh + (size_t)i * V;
+                for (int b = 0; b < nv; ++b) {
+                    float32x4_t sv = vmulq_f32(gv, vld1q_f32(row + b * 4));
+                    vst1q_f32(row + b * 4, sv);
+                    vst1q_f32(kv + b * 4, vfmaq_f32(vld1q_f32(kv + b * 4), kk, sv));
+                    vst1q_f32(oq + b * 4, vfmaq_f32(vld1q_f32(oq + b * 4), qq, sv));
+                }
+                for (int j = vt0; j < V; ++j) {
+                    float sv = gval * row[j];
+                    row[j] = sv;
+                    kv[j] += kt[i] * sv;
+                    oq[j] += qt[i] * sv;
+                }
+            }
+            for (int b = 0; b < nv; ++b) {
+                float32x4_t d = vmulq_f32(vsubq_f32(vld1q_f32(vt + b * 4), vld1q_f32(kv + b * 4)),
+                                           vdupq_n_f32(bt));
+                vst1q_f32(delta + b * 4, d);
+                vst1q_f32(out_ + ((size_t)t * Hv + h) * V + b * 4,
+                          vfmaq_f32(vld1q_f32(oq + b * 4), vdupq_n_f32(qk), d));
+            }
+            for (int j = vt0; j < V; ++j) {
+                delta[j] = (vt[j] - kv[j]) * bt;
+                out_[(size_t)(t * Hv + h) * V + j] = oq[j] + qk * delta[j];
+            }
+            for (int i = 0; i < K; ++i) {
+                const float32x4_t kk = vdupq_n_f32(kt[i]);
+                float *row = Sh + (size_t)i * V;
+                for (int b = 0; b < nv; ++b)
+                    vst1q_f32(row + b * 4, vfmaq_f32(vld1q_f32(row + b * 4), kk,
+                                                     vld1q_f32(delta + b * 4)));
+                for (int j = vt0; j < V; ++j) row[j] += kt[i] * delta[j];
+            }
+        }
 #else
         for (int t = 0; t < T; ++t) {
             const float gt = expf(g_[t * Hv + h]);
@@ -1003,7 +1182,7 @@ extern "C" void q35moe_delta_scan(const float *q_, const float *k_, const float 
 
 /* ------------------------------------------------------------------ elementwise */
 /* a[i] <- silu(a[i]) * b[i] */
-extern "C" void q35moe_silu_mul(float *a, const float *b, int n) {
+Q35MOE_API extern "C" void q35moe_silu_mul(float *a, const float *b, int n) {
     for (int i = 0; i < n; ++i) {
         float v = a[i];
         a[i] = v / (1.0f + expf(-v)) * b[i];
@@ -1011,6 +1190,6 @@ extern "C" void q35moe_silu_mul(float *a, const float *b, int n) {
 }
 
 /* y[i] += alpha * x[i] */
-extern "C" void q35moe_add_scaled(float *y, const float *x, float alpha, int n) {
+Q35MOE_API extern "C" void q35moe_add_scaled(float *y, const float *x, float alpha, int n) {
     for (int i = 0; i < n; ++i) y[i] += alpha * x[i];
 }

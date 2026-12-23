@@ -67,6 +67,21 @@ class SafetensorsDir:
         self._views[name] = arr
         return arr
 
+    def detect_prefix(self, marker: str) -> str:
+        """Return the tensor-name prefix that precedes ``marker`` (e.g. pass
+        ``"layers.0.mlp.experts.0.gate_proj."`` to get ``"model.language_model."``).
+
+        Different checkpoints / re-exports wrap the same decoder under different
+        names (``model.language_model.``, ``model.``, ``language_model.model.``,
+        no prefix).  Rather than hard-coding one layout, locate the marker in the
+        header table once."""
+        for name in self.tensors:
+            i = name.find(marker)
+            if i >= 0:
+                return name[:i]
+        raise KeyError(f"no tensor containing {marker!r} in {self.path} "
+                       f"({len(self.tensors)} tensors)")
+
     def advise(self, name: str, advice: int = 1) -> bool:
         """madvise() the mmap that holds ``name`` (1 = MADV_RANDOM, 2 = MADV_SEQUENTIAL)."""
         try:

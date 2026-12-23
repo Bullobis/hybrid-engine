@@ -104,11 +104,12 @@ class Q35MoeModel:
                           tuple(rp.get("mrope_section", c.get("mrope_section", (11, 11, 10)))))
         qc = self.config.get("quantization_config") or {}
         self.gptq_group = qc.get("group_size", 128)
-        if qc.get("bits", 4) != 4:
-            raise ValueError("only 4-bit GPTQ experts are supported")
-        if qc.get("desc_act", False) or qc.get("static_groups", False):
-            raise ValueError("only desc_act=false / static_groups=false GPTQ is supported")
         self.ck = SafetensorsDir(self.model_dir)
+        try:
+            self._lang = self.ck.detect_prefix("layers.0.mlp.experts.0.gate_proj.")
+        except KeyError:
+            self._lang = _LANG
+        self.expert_fmt = self._detect_expert_format()
         self.lib = Kernels(threads=threads, lib="auto" if backend != "numpy" else None)
         self.backend = self.lib.backend
         # optional packed dense weights (see pack.py); "none" ignores them
@@ -131,19 +132,39 @@ class Q35MoeModel:
             n = len(self.ck.tensors)
             pk = ("none" if self.packed is None else
                   f"q{self.packed_manifest['bits']} x{len(self.packed_manifest['weights'])}")
-            print(f"[q35moe] {n} tensors, backend={self.backend} avx512={self.lib.avx512} "
-                  f"avx2={self.lib.avx2} layers={self.n_layer} experts={self.n_expert}x{self.topk} "
-                  f"packed_dense={pk} prefetch={self.prefetch and self.lib._prefetch_range is not None}")
+            print(f"[q35moe] {n} tensors, backend={self.backend} isa={self.lib.isa} "
+                  f"avx512={self.lib.avx512} avx2={self.lib.avx2} neon={self.lib.neon} layers={self.n_layer} experts={self.n_expert}x{self.topk} "
+                  f"packed_dense={pk} experts={self.expert_fmt} prefetch={self.prefetch and self.lib._prefetch_range is not None}")
+
+    def _detect_expert_format(self) -> str:
+        """'gptq4' (qweight/qzeros/scales int4 experts) or 'bf16' (plain weight)."""
+        base = f"{self._lang}layers.0.mlp.experts.0.gate_proj."
+        if base + "qweight" in self.ck:
+            qc = self.config.get("quantization_config") or {}
+            if qc.get("bits", 4) != 4:
+                raise ValueError(f"only 4-bit GPTQ experts are supported (got bits={qc.get('bits')})")
+            if qc.get("desc_act", False) or qc.get("static_groups", False):
+                raise ValueError("only desc_act=false / static_groups=false GPTQ is supported")
+            return "gptq4"
+        if base + "weight" in self.ck:
+            return "bf16"
+        raise ValueError(f"cannot find routed-expert weights under {base!r}: expected "
+                         "qweight/qzeros/scales (GPTQ int4) or weight (bf16)")
 
     def _verify_expert_layout(self):
         """g_idx must be contiguous groups (desc_act=false); checked on one tensor."""
-        name = f"{_LANG}layers.0.mlp.experts.0.gate_proj.g_idx"
+        if self.expert_fmt != "gptq4":
+            w = self.ck.get(f"{self._lang}layers.0.mlp.experts.0.gate_proj.weight")
+            if w.shape != (self.inter, self.hidden):
+                raise ValueError(f"unexpected expert gate_proj weight shape {w.shape}")
+            return
+        name = f"{self._lang}layers.0.mlp.experts.0.gate_proj.g_idx"
         if name in self.ck:
             gi = self.ck.get(name)
             want = np.arange(gi.size, dtype=gi.dtype) // self.gptq_group
             if not np.array_equal(gi, want):
                 raise ValueError("expert g_idx is not contiguous; desc_act=true checkpoints unsupported")
-        ref = self.ck.get(f"{_LANG}layers.0.mlp.experts.0.gate_proj.qweight")
+        ref = self.ck.get(f"{self._lang}layers.0.mlp.experts.0.gate_proj.qweight")
         if ref.shape[1] != self.inter or ref.shape[0] * 8 != self.hidden:
             raise ValueError(f"unexpected expert gate_proj qweight shape {ref.shape}")
 
@@ -190,9 +211,11 @@ class Q35MoeModel:
                 return self.lib.gptq4_gemv(x, qw, pk.get(name + ".qzeros"), pk.get(name + ".scales"),
                                            qw.shape[0] * 8, qw.shape[1], int(pm.get("group", 128)))
         w = self.ck.get(name)
-        if w.dtype != np.uint16:
-            raise TypeError(f"{name}: expected bf16 weight, found {self.ck.info(name)}")
-        return self.lib.bf16_gemv(x, w)
+        if w.dtype == np.uint16:
+            return self.lib.bf16_gemv(x, w)
+        if w.dtype in (np.float32, np.float16):
+            return np.ascontiguousarray(x, dtype=np.float32) @ np.asarray(w, dtype=np.float32).T
+        raise TypeError(f"{name}: expected bf16/f32 weight, found {self.ck.info(name)}")
 
     def _rms(self, x, name):
         return rms_norm(x, self._small_f32(name), self.eps)
@@ -210,7 +233,7 @@ class Q35MoeModel:
         return silu(out)
 
     def _linear_attn(self, x, i):
-        p = f"{_LANG}layers.{i}.linear_attn."
+        p = f"{self._lang}layers.{i}.linear_attn."
         T = x.shape[0]
         qkv = self._lin(x, p + "in_proj_qkv.weight")
         z = self._lin(x, p + "in_proj_z.weight")
@@ -240,7 +263,7 @@ class Q35MoeModel:
         return self._lin(out.reshape(T, self.n_v * self.v_dim), p + "out_proj.weight")
 
     def _attn(self, x, i, pos):
-        p = f"{_LANG}layers.{i}.self_attn."
+        p = f"{self._lang}layers.{i}.self_attn."
         T = x.shape[0]
         H, KV, D = self.n_head, self.n_kv, self.head_dim
         qg = self._lin(x, p + "q_proj.weight").reshape(T, H, 2 * D)
@@ -279,6 +302,11 @@ class Q35MoeModel:
         return self._lin(out, p + "o_proj.weight")
 
     def _expert_gemv(self, x, prefix):
+        if self.expert_fmt == "bf16":
+            w = self.ck.get(prefix + "weight")
+            if w.dtype == np.uint16:
+                return self.lib.bf16_gemv(x, w)
+            return np.ascontiguousarray(x, dtype=np.float32) @ np.asarray(w, dtype=np.float32).T
         qw = self.ck.get(prefix + "qweight")
         K = qw.shape[0] * 8                    # 2048 for gate/up, 512 for down
         N = qw.shape[1]
@@ -294,16 +322,17 @@ class Q35MoeModel:
         # one batch per layer: stale ranges from earlier layers are dropped so a
         # slow disk never accumulates a backlog
         self.lib.clear_prefetch()
+        sufs = ("weight",) if self.expert_fmt == "bf16" else ("qweight", "qzeros", "scales")
         for e in np.unique(np.asarray(idx)).tolist():
             ep = p + f"experts.{int(e)}."
             for proj in ("gate_proj.", "up_proj.", "down_proj."):
-                for suf in ("qweight", "qzeros", "scales"):
+                for suf in sufs:
                     name = ep + proj + suf
                     if name in self.ck:
                         self.lib.prefetch(self.ck.get(name))
 
     def _mlp(self, x, i, trace=None):
-        p = f"{_LANG}layers.{i}.mlp."
+        p = f"{self._lang}layers.{i}.mlp."
         T = x.shape[0]
         # router: softmax -> top-k -> renormalise (first, so the expert read-ahead
         # can start before the shared expert / expert GEMVs run)
@@ -340,7 +369,7 @@ class Q35MoeModel:
 
     # ------------------------------------------------------------------ forward
     def embed(self, ids):
-        E = self.ck.get(_LANG + "embed_tokens.weight")
+        E = self.ck.get(self._lang + "embed_tokens.weight")
         rows = np.asarray(E[np.asarray(ids)])
         return (rows.astype(np.uint32) << 16).view(np.float32)
 
@@ -352,18 +381,18 @@ class Q35MoeModel:
         x = self.embed(ids)
         pos = np.arange(self.pos, self.pos + T)
         for i in range(self.n_layer):
-            h = self._rms(x, f"{_LANG}layers.{i}.input_layernorm.weight")
+            h = self._rms(x, f"{self._lang}layers.{i}.input_layernorm.weight")
             if self.layer_types[i] == "linear_attention":
                 y = self._linear_attn(h, i)
             else:
                 y = self._attn(h, i, pos)
             x = x + y
-            h = self._rms(x, f"{_LANG}layers.{i}.post_attention_layernorm.weight")
+            h = self._rms(x, f"{self._lang}layers.{i}.post_attention_layernorm.weight")
             x = x + self._mlp(h, i, trace=None if trace is None else trace)
             if trace is not None:
                 trace.append(("layer_out", i, x.copy()))
         self.pos += T
-        h = self._rms(x, _LANG + "norm.weight")
+        h = self._rms(x, self._lang + "norm.weight")
         if trace is not None:
             trace.append(("final_norm", h.copy()))
         return h[-1:] if last_only else h

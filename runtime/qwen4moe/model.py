@@ -164,10 +164,14 @@ class Qwen4MoeModel:
                 qc = {"bits": qcfg.get("bits", 4), "group_size": qcfg.get("group_size", 32),
                       "desc_act": qcfg.get("desc_act", False), "sym": qcfg.get("sym", True)}
         self.gptq_group = int(qc.get("group_size", 32))
-        if int(qc.get("bits", 4)) != 4 or qc.get("desc_act", False):
-            raise ValueError("only 4-bit GPTQ experts (desc_act=false) are supported")
-
         self.ck = SafetensorsDir(self.model_dir)
+        # Tensor names are located instead of assumed: "model.language_model." for
+        # the palmfuture release, "model." or another wrapper in re-exports.
+        try:
+            self._lang = self.ck.detect_prefix("layers.0.mlp.experts.0.gate_proj.")
+        except KeyError:
+            self._lang = _LANG
+        self.expert_fmt = self._detect_expert_format()
         self.lib = Kernels(threads=threads, lib="auto" if backend != "numpy" else None)
         self.backend = self.lib.backend
         self.packed = None
@@ -195,23 +199,42 @@ class Qwen4MoeModel:
         self._init_state()
         if verbose:
             pk = "none" if self.packed is None else f"q{self.packed_manifest['bits']} x{len(self.packed_manifest['weights'])}"
-            print(f"[qwen4moe] {len(self.ck.tensors)} tensors, backend={self.backend} avx512={self.lib.avx512} "
-                  f"avx2={self.lib.avx2} layers={self.n_layer} experts={self.n_expert}x{self.topk} hc={self.hc} "
-                  f"ple_layer={self.ple_layer} packed_dense={pk} gptq_zoff={self.gptq_zoff} "
+            print(f"[qwen4moe] {len(self.ck.tensors)} tensors, backend={self.backend} isa={self.lib.isa} "
+                  f"avx512={self.lib.avx512} avx2={self.lib.avx2} neon={self.lib.neon} layers={self.n_layer} experts={self.n_expert}x{self.topk} hc={self.hc} "
+                  f"ple_layer={self.ple_layer} packed_dense={pk} experts={self.expert_fmt} zoff={self.gptq_zoff} "
                   f"prefetch={self.prefetch and self.lib._prefetch_range is not None} act8={self.act8}")
 
     # ------------------------------------------------------------------ layout checks
+    def _detect_expert_format(self) -> str:
+        """'gptq4' (qweight/qzeros/scales int4 experts) or 'bf16' (plain weight)."""
+        base = f"{self._lang}layers.0.mlp.experts.0.gate_proj."
+        if base + "qweight" in self.ck:
+            qc = self.config.get("quantization_config") or {}
+            if int(qc.get("bits", 4)) != 4 or qc.get("desc_act", False):
+                raise ValueError("only 4-bit GPTQ experts with desc_act=false are supported; "
+                                 f"got bits={qc.get('bits')} desc_act={qc.get('desc_act')}")
+            return "gptq4"
+        if base + "weight" in self.ck:
+            return "bf16"
+        raise ValueError(f"cannot find routed-expert weights under {base!r}: expected "
+                         "qweight/qzeros/scales (GPTQ int4) or weight (bf16)")
+
     def _verify_expert_layout(self):
-        name = f"{_LANG}layers.0.mlp.experts.0.gate_proj.g_idx"
+        if self.expert_fmt != "gptq4":
+            w = self.ck.get(f"{self._lang}layers.0.mlp.experts.0.gate_proj.weight")
+            if w.shape != (self.inter, self.hidden):
+                raise ValueError(f"unexpected expert gate_proj weight shape {w.shape}")
+            return
+        name = f"{self._lang}layers.0.mlp.experts.0.gate_proj.g_idx"
         if name in self.ck:
             gi = self.ck.get(name)
             want = np.arange(gi.size, dtype=gi.dtype) // self.gptq_group
             if not np.array_equal(gi, want):
                 raise ValueError("expert g_idx is not contiguous; desc_act=true checkpoints unsupported")
-        qw = self.ck.get(f"{_LANG}layers.0.mlp.experts.0.gate_proj.qweight")
+        qw = self.ck.get(f"{self._lang}layers.0.mlp.experts.0.gate_proj.qweight")
         if qw.shape[1] != self.inter or qw.shape[0] * 8 != self.hidden:
             raise ValueError(f"unexpected expert gate_proj qweight shape {qw.shape}")
-        qw = self.ck.get(f"{_LANG}layers.0.mlp.experts.0.down_proj.qweight")
+        qw = self.ck.get(f"{self._lang}layers.0.mlp.experts.0.down_proj.qweight")
         if qw.shape[1] != self.hidden or qw.shape[0] * 8 != self.inter:
             raise ValueError(f"unexpected expert down_proj qweight shape {qw.shape}")
 
@@ -220,8 +243,10 @@ class Qwen4MoeModel:
         store the zero point directly (0x88888888 -> 8), while gptqmodel / AutoGPTQ
         files store zero-1 (0x77777777 -> 7).  Pick the offset in {0, 1} that makes
         the dequantised weights of a sample expert zero-mean."""
+        if self.expert_fmt != "gptq4":
+            return 0
         if p is None:
-            p = f"{_LANG}layers.0.mlp.experts.0.gate_proj."
+            p = f"{self._lang}layers.0.mlp.experts.0.gate_proj."
         qw = self.ck.get(p + "qweight")
         qz = self.ck.get(p + "qzeros")
         sc = self.ck.get(p + "scales").astype(np.float32)
@@ -252,7 +277,7 @@ class Qwen4MoeModel:
         self.ple_hd = 0
         if self.ple_layer is None:
             return
-        p = f"{_LANG}layers.{self.ple_layer}.ple.ple_embedding."
+        p = f"{self._lang}layers.{self.ple_layer}.ple.ple_embedding."
         self.ple_mult = self.ck.get(p + "layer_multipliers").astype(np.int64)
         self.ple_vsizes = self.ck.get(p + "ngram_heads_vocab_sizes").astype(np.int64)
         self.ple_offsets = self.ck.get(p + "ngram_heads_offsets").astype(np.int64)
@@ -328,9 +353,11 @@ class Qwen4MoeModel:
                                            qw.shape[0] * 8, qw.shape[1], int(pm.get("group", 128)),
                                            act8=self.act8)
         w = self.ck.get(name)
-        if w.dtype != np.uint16:
-            raise TypeError(f"{name}: expected bf16 weight, found {self.ck.info(name)}")
-        return self.lib.bf16_gemv(x, w)
+        if w.dtype == np.uint16:
+            return self.lib.bf16_gemv(x, w)
+        if w.dtype in (np.float32, np.float16):
+            return np.ascontiguousarray(x, dtype=np.float32) @ np.asarray(w, dtype=np.float32).T
+        raise TypeError(f"{name}: expected bf16/f32 weight, found {self.ck.info(name)}")
 
     def _rms(self, x, name, zero_centered=True, group=None):
         return rms_norm(x, self._small_f32(name), self.eps, zero_centered=zero_centered, group=group)
@@ -392,7 +419,7 @@ class Qwen4MoeModel:
         return out.reshape(T, self.ple_embed_dim)
 
     def _ple(self, x, ids):
-        p = f"{_LANG}layers.{self.ple_layer}.ple."
+        p = f"{self._lang}layers.{self.ple_layer}.ple."
         T = x.shape[0]
         hc, H = self.hc, self.hidden
         E = self._ple_ngram(ids)
@@ -428,7 +455,7 @@ class Qwen4MoeModel:
         return silu(out)
 
     def _linear_attn(self, x, i, snap=None):
-        p = f"{_LANG}layers.{i}.linear_attn."
+        p = f"{self._lang}layers.{i}.linear_attn."
         T = x.shape[0]
         qkv = self._lin(x, p + "in_proj_qkv.weight")
         z = self._lin(x, p + "in_proj_z.weight")
@@ -468,7 +495,7 @@ class Qwen4MoeModel:
         if st is None:
             st = self
         if prefix is None:
-            prefix = f"{_LANG}layers.{i}."
+            prefix = f"{self._lang}layers.{i}."
         p = prefix + "self_attn.indexer."
         qraw = qk_row[:self.idx_heads * self.idx_dim].reshape(1, self.idx_heads, self.idx_dim)
         kraw = qk_row[self.idx_heads * self.idx_dim:].reshape(1, self.idx_dim)
@@ -517,7 +544,7 @@ class Qwen4MoeModel:
         if st is None:
             st = self
         if prefix is None:
-            prefix = f"{_LANG}layers.{i}."
+            prefix = f"{self._lang}layers.{i}."
         T = x.shape[0]
         qk = self._lin(x, prefix + "self_attn.indexer.index_qk_proj.weight")
         if p0 is None:
@@ -540,7 +567,7 @@ class Qwen4MoeModel:
 
     # ------------------------------------------------------------------ full attention
     def _attn(self, x, i, cos, sin, snap=None):
-        p = f"{_LANG}layers.{i}.self_attn."
+        p = f"{self._lang}layers.{i}.self_attn."
         T = x.shape[0]
         H, KV, D = self.n_head, self.n_kv, self.head_dim
         qg = self._lin(x, p + "q_proj.weight").reshape(T, H, 2, D)
@@ -590,6 +617,11 @@ class Qwen4MoeModel:
 
     # ------------------------------------------------------------------ MoE
     def _expert_gemv(self, x, prefix, zoff=None):
+        if self.expert_fmt == "bf16":
+            w = self.ck.get(prefix + "weight")
+            if w.dtype == np.uint16:
+                return self.lib.bf16_gemv(x, w)
+            return np.ascontiguousarray(x, dtype=np.float32) @ np.asarray(w, dtype=np.float32).T
         qw = self.ck.get(prefix + "qweight")
         K = qw.shape[0] * 8
         N = qw.shape[1]
@@ -607,17 +639,18 @@ class Qwen4MoeModel:
         # one batch per layer: stale ranges from earlier layers are dropped so a
         # slow disk never accumulates a backlog
         self.lib.clear_prefetch()
+        sufs = ("weight",) if self.expert_fmt == "bf16" else ("qweight", "qzeros", "scales")
         for e in np.unique(np.asarray(idx)).tolist():
             ep = p + f"experts.{int(e)}."
             for proj in ("gate_proj.", "up_proj.", "down_proj."):
-                for suf in ("qweight", "qzeros", "scales"):
+                for suf in sufs:
                     name = ep + proj + suf
                     if name in self.ck:
                         self.lib.prefetch(self.ck.get(name))
 
     def _mlp(self, x, i, trace=None, p=None, zoff=None):
         if p is None:
-            p = f"{_LANG}layers.{i}.mlp."
+            p = f"{self._lang}layers.{i}.mlp."
         T = x.shape[0]
         # router: softmax -> top-k (-> renormalise).  Done first so the expert
         # read-ahead can start before the shared expert / expert GEMVs run.
@@ -676,7 +709,7 @@ class Qwen4MoeModel:
 
     # ------------------------------------------------------------------ forward
     def embed(self, ids):
-        E = self.ck.get(_LANG + "embed_tokens.weight")
+        E = self.ck.get(self._lang + "embed_tokens.weight")
         return bf16_to_f32(E[np.asarray(ids, dtype=np.int64)])
 
     def forward(self, ids, last_only: bool = False, trace: list | None = None,
@@ -704,7 +737,7 @@ class Qwen4MoeModel:
                         x[t:t + 1] = x[t:t + 1] + self._ple(x[t:t + 1], ids[t:t + 1])
                         snaps[t]["ple_conv"] = self.ple_conv_state.copy()
                         snaps[t]["ple_ctx"] = self.ple_ctx.copy()
-            pre = f"{_LANG}layers.{i}."
+            pre = f"{self._lang}layers.{i}."
             mixed, hyper_in, inj = self._gated_residual(x, pre + "attn_hyper_connection.")
             if self.layer_types[i] == "linear_attention":
                 y = self._linear_attn(mixed, i, snap=snaps)
@@ -717,7 +750,7 @@ class Qwen4MoeModel:
             if trace is not None:
                 trace.append(("layer", i, x.copy()))
         self.last_hidden = x                      # multi-stream state before the final mixer
-        x = self._gated_residual(x, _LANG + "hyper_connection_mixer.", use_combine=False)
+        x = self._gated_residual(x, self._lang + "hyper_connection_mixer.", use_combine=False)
         self.pos += T
         if snap:
             self._snaps = snaps

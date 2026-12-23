@@ -1,56 +1,148 @@
-"""C++17 kernels for the Qwen3.5-MoE runtime (built on demand with g++).
+"""C++17 kernels for the Qwen3.5-MoE / Qwen4-MoE runtimes (built on demand).
 
-Primary path: ``runtime/csrc/q35moe_kernels.cpp`` compiled to
-``_q35moe_kernels.so``: AVX-512+FMA when the host has it, an explicit AVX2+FMA
-path when it only has AVX2, plain C otherwise.  Set ``HBE_Q35MOE_KERNEL_SO`` to
-load a prebuilt library instead (e.g. an AVX2 build to test on an AVX-512 host).
+Primary path: ``runtime/csrc/q35moe_kernels.cpp`` compiled to a shared library
+next to this file: AVX-512+FMA, AVX2+FMA (x86-64), NEON (ARM64: Linux, macOS
+Apple Silicon, Windows on ARM) or plain C on anything else.  Set
+``HBE_Q35MOE_KERNEL_SO`` to load a prebuilt library instead (e.g. an AVX2 build
+to test on an AVX-512 host).
+
+The build tries, in order, every C++17 compiler found on the host (``$HBE_CXX``
+if set, then g++, clang++, c++, and on Windows also clang-cl / cl), and for each
+one progressively simpler flag sets: ``-march=native -fopenmp`` (fastest),
+``-march=native``, ``-fopenmp``, and finally plain ``-O3 -shared``.  OpenMP is
+therefore optional: macOS clang without libomp, or a Windows MSVC build, still
+produces a working (single-threaded) library.  ``LAST_BUILD_ERROR`` keeps the
+tail of the last compiler error for diagnostics.
+
 Pure-numpy fallbacks with the same semantics keep the runtime usable on
-machines without a compiler; ``Kernels.backend`` reports which one is live.
+machines without any compiler; ``Kernels.backend`` reports which one is live.
 """
 from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 
 import numpy as np
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SRC = os.path.join(os.path.dirname(_HERE), "csrc", "q35moe_kernels.cpp")
-_LIB = os.path.join(_HERE, "_q35moe_kernels.so")
+
+
+def _lib_suffix() -> str:
+    if sys.platform.startswith("win"):
+        return ".dll"
+    if sys.platform == "darwin":
+        return ".dylib"
+    return ".so"
+
+
+_LIB = os.path.join(_HERE, "_q35moe_kernels" + _lib_suffix())
+_LEGACY_SO = os.path.join(_HERE, "_q35moe_kernels.so")     # pre-1.10 Linux builds
 
 _lib = None
 _tried = False
+LAST_BUILD_ERROR = ""
+
+
+def compiler_candidates() -> list[str]:
+    env = os.environ.get("HBE_CXX")
+    if env:
+        return [env]
+    if sys.platform.startswith("win"):
+        names = ["g++", "clang++", "clang-cl", "cl"]
+    else:
+        names = ["g++", "clang++", "c++"]
+    return [c for c in names if shutil.which(c)]
+
+
+def _build_cmds(cxx: str, out: str):
+    """Flag sets for ``cxx``, fastest first.  ``out`` must end in the platform
+    library suffix (``.dll`` for MSVC-style drivers)."""
+    exe = os.path.basename(cxx).lower()
+    if exe in ("cl", "clang-cl", "cl.exe", "clang-cl.exe"):
+        return [[cxx, "/nologo", "/O2", "/std:c++17", "/EHsc", "/MD", "/LD",
+                 "/D_CRT_SECURE_NO_WARNINGS", _SRC, "/Fe:" + out, "/Fo:" + out + ".obj"]]
+    base = [cxx, "-O3", "-std=c++17", "-shared", "-fPIC", _SRC, "-o", out]
+    tail = ["-pthread"]
+    if not sys.platform.startswith("win"):
+        tail.append("-lm")
+    elif exe.startswith("g++"):
+        tail += ["-static-libgcc", "-static-libstdc++"]
+    variants = [["-march=native", "-fopenmp"], ["-march=native"], ["-fopenmp"], []]
+    return [base + v + tail for v in variants]
 
 
 def build(force: bool = False):
+    """Compile the kernels if the cached library is missing or stale.
+
+    Returns the library path, or None when no compiler could build it (the
+    reason is kept in ``LAST_BUILD_ERROR``).  Never raises."""
+    global LAST_BUILD_ERROR
     if not force and os.path.exists(_LIB) and os.path.getmtime(_LIB) >= os.path.getmtime(_SRC):
         return _LIB
+    if not force and not os.path.exists(_LIB) and sys.platform.startswith("linux") \
+            and os.path.exists(_LEGACY_SO) and os.path.getmtime(_LEGACY_SO) >= os.path.getmtime(_SRC):
+        return _LEGACY_SO
     if not os.path.exists(_SRC):
+        LAST_BUILD_ERROR = f"kernel source missing: {_SRC}"
         return None
-    try:
-        fd, tmp = tempfile.mkstemp(suffix=".so", dir=_HERE)
-        os.close(fd)
-        cmd = ["g++", "-O3", "-march=native", "-fopenmp", "-shared", "-fPIC",
-               "-std=c++17", "-o", tmp, _SRC, "-lm", "-pthread"]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-        if r.returncode != 0:
-            r = subprocess.run([c for c in cmd if c != "-march=native"],
-                               capture_output=True, text=True, timeout=240)
-        if r.returncode != 0:
-            os.unlink(tmp)
-            return None
-        os.replace(tmp, _LIB)
-        return _LIB
-    except (OSError, subprocess.SubprocessError):
+    cands = compiler_candidates()
+    if not cands:
+        LAST_BUILD_ERROR = "no C++ compiler found (tried g++, clang++, c++; set HBE_CXX)"
         return None
+    errs = []
+    for cxx in cands:
+        for cmd in _build_cmds(cxx, _LIB):
+            tmp = None
+            try:
+                # build next to the destination so the final rename is atomic (and
+                # does not cross filesystems if _LIB was redirected elsewhere)
+                fd, tmp = tempfile.mkstemp(suffix=_lib_suffix(), dir=os.path.dirname(os.path.abspath(_LIB)))
+                os.close(fd)
+                os.unlink(tmp)
+                cmd = [c.replace(_LIB, tmp) for c in cmd]
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+                if r.returncode == 0 and os.path.exists(tmp):
+                    try:
+                        os.replace(tmp, _LIB)
+                    except OSError:
+                        shutil.copyfile(tmp, _LIB)
+                        os.unlink(tmp)
+                    LAST_BUILD_ERROR = ""
+                    return _LIB
+                errs.append(f"{os.path.basename(cxx)} {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}")
+            except (OSError, subprocess.SubprocessError) as e:
+                errs.append(f"{os.path.basename(cxx)}: {e}")
+            finally:
+                if tmp and os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+    LAST_BUILD_ERROR = errs[-1] if errs else "kernel build failed"
+    return None
 
 
-def set_threads(n: int):
-    for name in ("libgomp.so.1", "libgomp.so", "libomp.so"):
+def set_threads(n: int, lib=None):
+    """Set the OpenMP thread count.  Prefers the library's own exported
+    ``q35moe_set_threads`` (works on every platform); falls back to loading the
+    OpenMP runtime directly."""
+    n = max(1, int(n))
+    lib = lib if lib is not None else load()
+    f = getattr(lib, "q35moe_set_threads", None) if lib is not None else None
+    if f is not None:
+        f.argtypes = [ctypes.c_int]
+        f.restype = None
+        f(n)
+        return True
+    for name in ("libgomp.so.1", "libgomp.so", "libomp.so", "libomp.dylib",
+                 "libgomp.dylib", "libiomp5.dylib", "vcomp140.dll", "libomp.dll"):
         try:
-            ctypes.CDLL(name).omp_set_num_threads(ctypes.c_int(max(1, int(n))))
+            ctypes.CDLL(name).omp_set_num_threads(ctypes.c_int(n))
             return True
         except (OSError, AttributeError):
             continue
@@ -69,8 +161,14 @@ def load():
         lib = ctypes.CDLL(p)
         vp, ci = ctypes.c_void_p, ctypes.c_int
         lib.q35moe_has_avx512.restype = ci
-        if hasattr(lib, "q35moe_has_avx2"):
-            lib.q35moe_has_avx2.restype = ci
+        for probe in ("q35moe_has_avx2", "q35moe_has_neon"):
+            if hasattr(lib, probe):
+                getattr(lib, probe).restype = ci
+        if hasattr(lib, "q35moe_set_threads"):
+            lib.q35moe_set_threads.argtypes = [ci]
+            lib.q35moe_set_threads.restype = None
+        if hasattr(lib, "q35moe_get_threads"):
+            lib.q35moe_get_threads.restype = ci
         if hasattr(lib, "q35moe_prefetch_range"):
             lib.q35moe_prefetch_range.argtypes = [vp, ctypes.c_size_t]
             lib.q35moe_prefetch_range.restype = None
@@ -100,6 +198,11 @@ def load():
 
 def lib_has_avx2(lib) -> bool:
     f = getattr(lib, "q35moe_has_avx2", None)
+    return bool(f()) if f is not None else False
+
+
+def lib_has_neon(lib) -> bool:
+    f = getattr(lib, "q35moe_has_neon", None)
     return bool(f()) if f is not None else False
 
 
@@ -152,12 +255,15 @@ def _np_delta_scan(q, k, v, g, beta, S, out):
 
 class Kernels:
     def __init__(self, lib="auto", threads: int | None = None):
-        if threads:
-            set_threads(threads)
         self.lib = load() if lib == "auto" else lib
+        if threads:
+            set_threads(threads, self.lib)
         self.backend = "cpp" if self.lib is not None else "numpy"
         self.avx512 = bool(self.lib.q35moe_has_avx512()) if self.lib is not None else False
         self.avx2 = bool(lib_has_avx2(self.lib)) if self.lib is not None else False
+        self.neon = bool(lib_has_neon(self.lib)) if self.lib is not None else False
+        self.isa = ("avx512" if self.avx512 else "avx2" if self.avx2
+                    else "neon" if self.neon else ("scalar" if self.lib is not None else "numpy"))
         self._prefetch_range = (self.lib.q35moe_prefetch_range
                                 if self.lib is not None and hasattr(self.lib, "q35moe_prefetch_range")
                                 else None)
